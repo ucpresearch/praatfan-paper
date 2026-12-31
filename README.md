@@ -94,7 +94,9 @@ version 0.2.0 of praatfan, praatfan-rust and praatfan-gpl.
   author = {Cohen Priva, Uriel},
   title  = {Praatfan: a permissively licensed acoustic analysis library for {Python}, {R}, and web applications},
   year   = {2026},
-  url    = {https://github.com/ucpresearch/praatfan-paper}
+  publisher = {Zenodo},
+  doi    = {10.5281/zenodo.25835810},
+  url    = {https://doi.org/10.5281/zenodo.25835810}
 }
 ```
 

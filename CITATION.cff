@@ -8,6 +8,7 @@ authors:
     affiliation: "Brown University"
 version: "1.0.0"
 date-released: 2026-12-31
+doi: 10.5281/zenodo.25835810
 license:            # the text, the code, and the recordings, in this order
   - CC-BY-4.0
   - MIT

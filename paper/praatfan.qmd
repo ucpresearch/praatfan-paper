@@ -7,6 +7,7 @@ author:
       given: Uriel
       family: Cohen Priva
 date: 2026-12-31
+doi: 10.5281/zenodo.25835810
 abstract: |
   Praatfan is a clean-room reimplementation of several of the acoustic
   analyses provided by Praat, including pitch, harmonicity, intensity,
@@ -2518,7 +2519,8 @@ The WebAssembly version also needs mini-racer in Python
 `\end{minipage}\bigskip`{=latex}
 
 The recordings, the scripts, and the source of this paper are at
-<https://github.com/ucpresearch/praatfan-paper>. The text is under the
+<https://github.com/ucpresearch/praatfan-paper>, and are archived at
+<https://doi.org/10.5281/zenodo.25835810>. The text is under the
 CC BY 4.0 license, the code is under the MIT license, and the recordings
 are in the public domain (CC0).
 
