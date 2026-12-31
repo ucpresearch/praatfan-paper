@@ -1,0 +1,89 @@
+<!-- Comparison metrics shared by every study of the word set. -->
+
+```{r}
+#| label: ev-metrics
+#| include: false
+hstate <- function(v) fifelse(is.na(v), "undef", fifelse(v <= -199.999, "floor", "finite"))
+rel <- function(a, r) abs(a - r) / pmax(abs(r), 1e-300)
+q99 <- function(d) if (length(d)) quantile(d, .99, names = FALSE) else NA_real_
+mx <- function(d) if (length(d)) max(d) else NA_real_
+## disagree: voicing (pitch), state (HNR: undefined / floor / finite), finite
+## (intensity), number of formants, defined (moments). Differences on the
+## frames where both are defined; tolerance as in the caption.
+pg_metrics <- function(b, m) {
+    out <- function(units, disagree, d, tol) {
+        data.table(
+            units = units, disagree = disagree,
+            within = mean(d <= tol), median = median(d), p99 = q99(d), max = mx(d)
+        )
+    }
+    switch(b,
+        pitch_ac = ,
+        pitch_cc = {
+            va <- !is.na(m$f0_a)
+            vr <- !is.na(m$f0_r)
+            out("cents", mean(va != vr), abs(1200 * log2(m$f0_a / m$f0_r))[va & vr], 1)
+        },
+        intensity = {
+            fa <- is.finite(m$value_a)
+            fr <- is.finite(m$value_r)
+            out("dB", mean(fa != fr), abs(m$value_a - m$value_r)[fa & fr], 0.01)
+        },
+        hnr_ac = ,
+        hnr_cc = {
+            sa <- hstate(m$value_a)
+            sr <- hstate(m$value_r)
+            f <- sa == "finite" & sr == "finite"
+            out("dB", mean(sa != sr), abs(m$value_a - m$value_r)[f], 0.1)
+        },
+        formant = {
+            d <- abs(unlist(m[, .(F1_a - F1_r, F2_a - F2_r, F3_a - F3_r)]))
+            out("Hz (F1-F3)", mean(m$n_a != m$n_r), d[!is.na(d)], 1)
+        },
+        moments = {
+            d <- rel(m$cog_a, m$cog_r)
+            out("relative (CoG)", mean(is.na(m$cog_a) != is.na(m$cog_r)), d[is.finite(d)], 1e-9)
+        }
+    )
+}
+CX_AN <- c(
+    pitch_ac = "pitch (ac)", pitch_cc = "pitch (cc)", hnr_ac = "HNR (ac)",
+    hnr_cc = "HNR (cc)", intensity = "intensity"
+)
+cx_val <- function(an) if (startsWith(an, "pitch")) "f0" else "value"
+## Per frame: the value as measured in the perturbed sound (x) and in the
+## reference sound (y), on the same frame times. For HNR the -200 floor is
+## "no value", as for unvoiced pitch frames.
+cx_defined <- function(an, v) if (startsWith(an, "hnr")) is.finite(v) & v > -199.999 else is.finite(v)
+cx_diff <- function(an, x, y) if (startsWith(an, "pitch")) abs(1200 * log2(x / y)) else abs(x - y)
+cx_units <- function(an) if (startsWith(an, "pitch")) "cents" else "dB"
+
+## Frame level: defined in one only; changed (> 1e-6) where defined in both.
+## Unit level (utterance or sentence): mean over its defined frames in each
+## version, as a user would report it; |difference| of the means, and the
+## share of units whose mean moved by more than 1 cent / 0.1 dB.
+cx_summ <- function(an, m) {
+    m[, `:=`(dx = cx_defined(an, x), dy = cx_defined(an, y))]
+    b <- m[dx & dy]
+    d <- cx_diff(an, b$x, b$y)
+    u <- m[, .(
+        mx = if (any(dx)) mean(x[dx]) else NA_real_, my = if (any(dy)) mean(y[dy]) else NA_real_,
+        vx = mean(dx), vy = mean(dy)
+    ), by = unit]
+    du <- cx_diff(an, u$mx, u$my)
+    du <- du[is.finite(du)]
+    tol <- if (startsWith(an, "pitch")) 1 else 0.1
+    data.table(
+        units = cx_units(an), frames = nrow(m), n_units = nrow(u),
+        def_flip = mean(m$dx != m$dy), lost = mean(m$dy & !m$dx), gained = mean(m$dx & !m$dy),
+        changed = mean(d > 1e-6), p99 = if (length(d)) quantile(d, .99, names = FALSE) else NA_real_,
+        u_moved = mean(du > tol), u_median = median(du), u_p95 = quantile(du, .95, names = FALSE),
+        u_max = if (length(du)) max(du) else NA_real_, u_lost = mean(is.na(u$mx) & !is.na(u$my)),
+        u_share = median(abs(u$vx - u$vy))
+    )
+}
+## A fixed number of decimals, rounded as sprintf("%.2f") does
+decimals <- function(x, digits) formatC(x, format = "f", digits = digits)
+pct <- function(x) ifelse(is.finite(x), decimals(100 * x, 2), "")
+num3 <- function(x) ifelse(is.finite(x), formatC(x, format = "g", digits = 3), "")
+```

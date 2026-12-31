@@ -1,0 +1,2529 @@
+---
+## quarto render praatfan.qmd
+engine: knitr
+title: "Praatfan: a permissively licensed acoustic analysis library for Python, R, and web applications"
+author:
+  - name:
+      given: Uriel
+      family: Cohen Priva
+date: 2026-12-31
+abstract: |
+  Praatfan is a clean-room reimplementation of several of the acoustic
+  analyses provided by Praat, including pitch, harmonicity, intensity,
+  formant, and spectral analyses. It was built from Praat's manual, the
+  papers it cites, and black-box testing. It aims at sound acoustic
+  signal processing, not full compatibility with Praat. We show how
+  to use it from Python and R, how close it gets to Praat frame by
+  frame and to formants measured by hand, and where it deliberately
+  differs.
+format:
+  pdf:
+    keep-tex: true
+    number-sections: true
+    colorlinks: true
+  html:
+    toc: true
+    number-sections: true
+bibliography: refs.bib
+## Fonts with the phonetic alphabet, all part of TeX Live (Gentium 7, package gentium-sil). Gentium has no sans or
+## monospaced version: New Computer Modern for the headings and the code
+mainfont: Gentium Book      # not "Gentium": TeX Live has an older font of that name
+sansfont: NewComputerModernSans10
+monofont: NewComputerModernMono10
+babelfonts:
+  hebrew: FreeSerif      # Gentium has no Hebrew
+execute:
+  echo: true
+  warning: false
+knitr:
+  opts_chunk:
+    comment: "#>"
+    class.output: "r"    # printed output looks like a comment in the code
+---
+
+
+
+```{r}
+#| label: setup
+#| include: false
+## PFP_DRAFT=1: log every chunk error and go on, instead of stopping at the first
+if (nzchar(Sys.getenv("PFP_DRAFT"))) {
+    knitr::opts_chunk$set(error = TRUE)
+    knitr::knit_hooks$set(error = function(x, options) {
+        message("CHUNK-ERROR ", options$label, ": ", x)
+        x
+    })
+}
+## Printed output is smaller than the code, in the PDF
+if (knitr::is_latex_output()) {
+    print_output <- knitr::knit_hooks$get("output")
+    knitr::knit_hooks$set(output = function(x, options) {
+        paste0(
+            "\n\n```{=latex}\n\\begingroup\\fvset{fontsize=\\footnotesize}\n```\n\n",
+            print_output(x, options),
+            "\n\n```{=latex}\n\\endgroup\n```\n\n"
+        )
+    })
+}
+## The paper's own copies of the R package and the engines, not the machine's
+.libPaths(c(normalizePath("../rlib", mustWork = TRUE), .libPaths()))
+Sys.setenv(R_LIBS = normalizePath("../rlib"), XDG_DATA_HOME = normalizePath("../engines", mustWork = TRUE))
+## Python chunks run through reticulate in the praatfan venv (0.2.0).
+reticulate::use_python("../venv/bin/python", required = TRUE)
+## Two of the paper's words: English "hypothesis" and Hebrew "Miriam"
+word <- function(f) normalizePath(file.path("../data/lingualibre-cc0/flac", f), mustWork = TRUE)
+english <- word("eng/eng_172791337.flac")
+## Phone boundaries of "hypothesis", aligned automatically; the stressed vowel corrected by hand
+english_textgrid <- normalizePath("../data/lingualibre-cc0/textgrids/eng_172791337.TextGrid", mustWork = TRUE)
+hebrew <- word("heb/heb_142280319.flac")
+```
+
+# Introduction
+
+Praatfan provides sound processing functions in Python, in R, and in
+web pages via WebAssembly. It is a clean-room reimplementation of
+several of Praat's algorithms, building on public documentation such
+as @Boersma.1993.acf, and on black-box testing. It is written in
+Python and Rust, and is distributed under the permissive MIT license.
+
+Praatfan GPL is a relatively direct translation of a number of Praat's
+analyses to Rust, and is compatible with Praatfan's Python, R, and
+WebAssembly interfaces. Because it is based on Praat's source code, it is
+distributed under the GPL-3 license, like Praat itself. It aims to match
+Praat 6.1.38 [@Praat2021], as run by Parselmouth [@parselmouth;
+@Parselmouth.2025], including choices we disagree with.
+
+Praatfan, however, does not match Praat perfectly, because
+compatibility with Praat is not the goal. We believe that the
+differences come mainly from implementation choices, rather than
+errors. Some of the differences are deliberate (@sec-diff), and
+Praatfan is as close as Praat is to formants measured by hand
+(@sec-h95), despite the different implementation. We recommend that
+those who need full compatibility with Praat's values use Praat itself
+or Praatfan GPL.
+
+
+# Using Praatfan {#sec-usage}
+
+## Overview
+
+The main examples are shown in both Python and R. They use two of the
+words from @sec-eval: an English one (*hypothesis*, `english`) and a
+Hebrew one ([מרים]{lang=he dir=rtl}, `hebrew`). Both recordings are in
+the public domain (CC0) and come with the paper, and so does a TextGrid
+with the phones of *hypothesis* (`english_textgrid`). In the examples,
+`english`, `hebrew`, and `english_textgrid` are the paths of these
+files. The Python examples read them from R, as `r.english` and so on.
+In a script of your own, use the path itself.
+
+Praatfan analyzes one channel at a time. In R, the argument `channel`
+chooses a channel of a stereo file, and in JavaScript
+`Sound.from_wav_channel` does. In Python, read the file with another
+package, such as soundfile, and pass one channel to `Sound`.
+
+## Measuring a vowel at its midpoint {#sec-vowel}
+
+We measure the pitch, formants, intensity, and harmonicity (the
+harmonics-to-noise ratio, HNR) of the stressed vowel of the word
+*hypothesis*, at its midpoint. The vowel's start and end come from the
+TextGrid, where the release and aspiration of the /p/ belong to the /p/
+and the vowel starts where low-frequency energy begins. Since Praatfan
+does not read TextGrids itself, the examples use the packages `praatio`
+[@praatio] in Python and `readtextgrid` [@readtextgrid] in R.
+
+Python offers two interfaces, which can be mixed. In the first, analyses
+are methods of a sound, such as `snd.to_pitch_ac()`, and their times and
+values are numpy arrays. In the second, the function `call` takes the
+names and arguments of Praat's commands, to provide compatibility with
+Parselmouth [@Parselmouth.2025]. Here we run the analyses with methods,
+and look up the values with `call`, which interpolates between frames as
+Praat does:
+
+```{python}
+from praatfan import Sound, call
+from praatio import textgrid
+
+grid = textgrid.openTextgrid(r.english_textgrid,
+                             includeEmptyIntervals=False)
+phones = grid.getTier("phones").entries
+vowel = next(phone for phone in phones if phone.label == "aa")
+midpoint = (vowel.start + vowel.end) / 2
+
+snd = Sound(r.english)
+
+pitch = snd.to_pitch_ac()
+formants = snd.to_formant_burg(time_step=0.01)
+intensity = snd.to_intensity()
+harmonicity = snd.to_harmonicity_ac()
+
+print("F0 ", call(pitch, "Get value at time",
+                  midpoint, "Hertz", "Linear"))
+for number in (1, 2, 3):
+    value = call(formants, "Get value at time",
+                 number, midpoint, "Hertz", "Linear")
+    print(f"F{number} ", value)
+print("dB ", call(intensity, "Get value at time",
+                  midpoint, "Linear"))
+print("HNR", call(harmonicity, "Get value at time",
+                  midpoint, "Linear"))
+```
+
+`call` covers Praat's common commands, but not all of them (`Get mean`, for example, is missing). It gives an error for a command it does not know.
+
+The same values can also be looked up without `call`, from the numpy
+arrays, as long as the frames on both sides of the time have a value:
+
+```{python}
+import numpy
+
+print("F0", numpy.interp(midpoint, pitch.xs(), pitch.values()))
+f1 = formants.formant_values(1)
+print("F1", numpy.interp(midpoint, formants.xs(), f1))
+```
+
+In R, every analysis returns a data frame with one row per frame. The function
+`pf_at` looks up the values at given times. Here each measure becomes a new
+column in a table of vowels:
+
+```{r}
+library(praatfan)
+library(readtextgrid)
+
+phones <- subset(read_textgrid(english_textgrid), tier_name == "phones")
+vowels <- subset(phones, text == "aa")
+vowels <- data.frame(
+    file = english, vowel = vowels$text,
+    time = (vowels$xmin + vowels$xmax) / 2
+)
+
+pitch <- pf_pitch(english)
+formants <- pf_formants(english, time_step = 0.01)
+intensity <- pf_intensity(english)
+harmonicity <- pf_harmonicity(english)
+
+vowels <- within(vowels, {
+    f0 <- pf_at(pitch, time)$f0
+    F1 <- pf_at(formants, time)$F1
+    F2 <- pf_at(formants, time)$F2
+    F3 <- pf_at(formants, time)$F3
+    db <- pf_at(intensity, time)$intensity
+    hnr <- pf_at(harmonicity, time)$hnr
+})
+vowels[, c("vowel", "time", "f0", "F1", "F2", "F3", "db", "hnr")]
+```
+
+## Migrating from Parselmouth
+
+Because `call` works as it does in Parselmouth, only the import and the line that
+opens the sound change in this example:
+
+```{python}
+# was: import parselmouth; from parselmouth.praat import call
+from praatfan import Sound, call
+
+snd = Sound(r.hebrew)
+formant = call(snd, "To Formant (burg)", 0.0, 5, 5500, 0.025, 50)
+print(call(formant, "Get value at time", 1, 0.3, "Hertz", "Linear"))
+```
+
+## JavaScript and web pages {#sec-web}
+
+```{r}
+#| label: web-setup
+#| include: false
+## The web build of the v0.2.0 release (praatfan-wasm.tar.gz), unpacked by hand or by setup.sh
+stopifnot("web/praatfan-wasm is missing: see the README" = file.exists("web/praatfan-wasm/praatfan_rust.js"))
+```
+
+```{python}
+#| label: web-recording
+#| include: false
+## The web build reads WAV, not FLAC. Copied in Python: R would turn the 16-bit samples
+## into 32-bit ones
+import numpy
+import soundfile
+
+samples, sample_rate = soundfile.read(r.english, dtype="int16")
+soundfile.write("web/hypothesis.wav", samples, sample_rate, subtype="PCM_16")
+assert numpy.array_equal(soundfile.read("web/hypothesis.wav", dtype="int16")[0], samples)
+```
+
+The same engine also runs in JavaScript, as WebAssembly. The following
+example measures the same vowel, using a WAV copy of *hypothesis*. In
+JavaScript every setting has to be given explicitly, and Praatfan does
+not yet have a function that looks up a value at a given time. We plan
+to include such a function in a later version, but for now the paper's
+repository provides one, `valueAt`, in a small separate file. Like
+`pf_at` in R, it interpolates between the two frames around that time:
+
+```{node}
+//| label: web-example
+//| engine.opts: "--input-type=module"
+//| class-source: js
+import { readFile } from "node:fs/promises";
+import init, { Sound } from "./web/praatfan-wasm/praatfan_rust.js";
+import { valueAt } from "./web/value-at.mjs";
+
+await init({ module_or_path:
+    await readFile("web/praatfan-wasm/praatfan_rust_bg.wasm") });
+const sound = Sound.from_wav(await readFile("web/hypothesis.wav"));
+
+const pitch = sound.to_pitch_ac(0, 75, 600);
+const formants = sound.to_formant_burg(0.01, 5, 5500, 0.025, 50);
+
+const midpoint = 0.4957;
+const f0 = valueAt(pitch.times(), pitch.values(), midpoint);
+console.log("F0", f0);
+for (const number of [1, 2, 3]) {
+    const values = formants.formant_values(number);
+    const value = valueAt(formants.times(), values, midpoint);
+    console.log(`F${number}`, value);
+}
+```
+
+The values differ very slightly from those in @sec-vowel, because the midpoint
+is rounded here.
+
+We ran this example with Node.js, which runs JavaScript outside the
+browser. In a web page, the only difference is in how files are read:
+`await init()` is enough to load the engine, and the recording is
+provided by the reader, for example through a file input. A complete
+page is in the paper's repository (`paper/web/vowel.html`). The folder
+`praatfan-wasm` holds the files of `praatfan-wasm.tar.gz`, which comes
+with each release (@sec-avail).
+
+For a full demonstration, see Ozen, our tool for acoustic analysis and
+annotation, which runs Praatfan in the browser:
+<https://ucpresearch.github.io/ozen-web/live/>.
+
+## NIST SPHERE and MP3 files {#sec-files}
+
+Many older speech corpora are distributed as NIST SPHERE files,
+sometimes compressed with *shorten* [@Robinson.1994.shorten]. Praatfan
+reads both kinds directly, in Python, R, and JavaScript, with no need to
+convert them first. Praat 6.1.38 reads uncompressed SPHERE files, but
+not those compressed with shorten. Praatfan GPL reads both.
+
+The decoder is Desphere [@CohenPriva2026desphere], a separate
+clean-room, MIT-licensed package we created for this purpose. It is
+built into Praatfan's Rust engine and its web build. The pure-Python
+version needs it only for files compressed with shorten, and it is then
+installed with `pip install "praatfan[sphere]"`. Desphere can also be
+used on its own, to convert SPHERE files to WAV.
+
+In the context of compressed sound files, it should be noted that MP3
+files' timing in Praat is not trivial. MP3 encoders pad a recording
+with silence at its start and end, and many, such as
+LAME [@LAME], record how much silence was added. Praatfan uses
+that record to remove the silence, so that times match those of the
+original uncompressed recording. Praat 6.1.38 does not: when we
+encoded *hypothesis* with LAME at 44.1 kHz, the word started 37 ms
+later in Praat than in the original, and at the right time in
+Praatfan. Files without the silence-padding record keep the silence.
+Praatfan GPL follows Praat here, unless it is asked to remove the
+silence (`gapless = TRUE` in R).
+
+A TextGrid made in Praat directly from an MP3 file therefore has shifted
+times. To force Praatfan to resemble Praat's behavior with MP3 files,
+read the sound with `gapless="praat"`, in Python or R. In Python, this
+needs the package `praatfan-rust`. In JavaScript, `Sound.from_wav` reads
+WAV and SPHERE files, but not MP3.
+
+# Clean-room method {#sec-method}
+
+
+Praatfan was written without consulting Praat's source code or code
+derived from it. Its algorithms were implemented based on published
+papers, standard numerical methods [@press1992], and Praat's public
+manual [@PraatManual]. The main papers are @Boersma.1993.acf for pitch
+and harmonicity and @childers1978 [pp. 252-255] for Burg's method.
+
+Praatfan was written largely with Claude, a large language model.
+Praat's source is public, so the model was likely exposed to it in
+training. A rule that the model suggests, and that then matches Praat,
+could be unintentionally based on Praat's code. Our goal was therefore
+correct analysis, and matching Praat was a convenient target rather than
+the goal itself. Each rule had to be backed by the documentation or by a
+black-box test. A rule taken from a document has a clear origin, and a
+value derived by black-box testing can be derived again by anyone. We
+cannot rule out that the model's memory contributed to the process, but
+we can show that the rules that match Praat's behavior follow from
+public documents or from Praat's output alone.
+
+Three safeguards cover what public sources (academic papers and Praat's
+manual) leave open:
+
+**Every value taken from Praat's behavior is derived by a script.** When
+the manual and the papers do not state a constant or a rule, a script
+finds it from Praat's output alone. Sometimes it reads the rule off
+directly. For example, it gives Praat a sound that is silent except for
+a single sample, and moves that one sample to see how much each position
+in a frame counts. In other cases, it generates candidates over a wide
+range and scores each of them against Praat. One example is the
+interpolation that refines pitch candidates in Praatfan's optional
+`compat` mode, which follows Praat more closely than the default mode
+(@sec-compat). Its depth is the number of samples it uses on each side
+of a point. Praat's manual describes such an interpolation for reading
+values off a signal, with a depth of 70 samples. But the manual does not
+state that the pitch analysis specifically uses 70 samples. In black-box
+tests of every depth between 1 and 1500 samples, 70 reproduced Praat's
+values to about 10^−16^, and its neighbors 69 and 71 were off by about
+10^−4^, which directly justifies using 70 for pitch interpolation. The
+scripts are documented in the Praatfan GitHub repository, and can be run
+again to demonstrate the process (one command,
+`scripts/compat/run_all.py`, runs most of them; some need TIMIT or
+Buckeye, which we cannot include).
+
+**Every constant has a stated origin.** A table in the repository lists the
+constants and conventions of the default mode, and what each of them rests on:
+
+* a publication or the manual;
+
+* a script of the kind just described; or
+
+* a choice of our own, which is not meant to equal Praat's.
+
+Some entries were originally included because they were numerically
+close to Praat's behavior, or because we thought they matched the
+documentation, but the subsequent script-driven discovery process showed
+that Praat does something else. They differ from Praat's, but we believe
+that they are not "errors." These entries are marked as such, and the
+default mode still applies them without further correction (@sec-diff).
+
+
+**A review searched for code without a documented origin.** Our Praatfan
+GPL project, which did have access to Praat's source, reviewed the
+Praatfan code twice. The review reported parts of the code whose origin
+was not documented or that might carry knowledge of the source, and gave
+the reasons. It did not say how to change them, so as not to pass on
+knowledge of the source. All such code was removed and replaced with
+code written from a new derivation. In some cases the new derivation was
+produced by a separate session working in an empty directory, with no
+access to the excised code, and provided only Praat's output to test
+against. The scripts and notes are in the repository.
+
+
+The usual clean-room principle separates two roles: one team studies
+the original and writes design notes, and another implements from the
+notes and never copies code. Praatfan mostly followed a stricter rule,
+one that did not use explicit design notes.  The one exception was the
+resampler, for which Praatfan GPL supplied design notes without code
+in an early version. What rested on them has since been derived again
+from the manual and from measurements.
+
+# Implementation {#sec-impl}
+
+
+Praatfan is implemented twice: in Python and in Rust. The Python
+version needs no compiled code of its own, and runs anywhere scipy,
+numpy, and soundfile are available. The Rust version was made for
+performance, and so that Praatfan can be used from other languages,
+such as R and JavaScript. The two implementations are verified to
+yield equivalent outputs on every release.  In the comparisons of
+@sec-eval they give the same figures.
+
+The Rust engine serves every language: 
+
+- From Python, through the package `praatfan-rust`. The pure-Python
+  package `praatfan` can operate on its own, but when `praatfan-rust` is
+  installed, `praatfan` uses it automatically, and scripts do not
+  change. If only `praatfan-gpl` is installed, `praatfan` uses that
+  instead.
+
+- From R, as WebAssembly (WASM) that ships inside the R package and
+  runs through the V8 package [@v8r], so that nothing else has to be
+  installed. The function `pf_setup()` installs the compiled program,
+  which is faster, or other engines such as Praatfan GPL (either as a
+  binary or as its own WebAssembly code).
+
+- From the command line or any other language, through the same
+  compiled program. It reads its requests and writes its results in JSON, a
+  common text format.
+
+- In web pages, as WebAssembly. The recording is analyzed in the
+  reader's browser, and does not have to leave their computer. This
+  makes it possible to build pages that process sensitive sound files
+  without sending them to a server.
+
+In Python, a script can also choose the version by name:
+
+```{python}
+from praatfan import Sound, set_backend
+
+for backend in ("praatfan", "praatfan_rust"):   # pure Python, then Rust
+    set_backend(backend)
+    f0 = Sound(r.hebrew).to_pitch_ac().values()
+    print(f"{backend:14}", f0[30:33])
+```
+
+**It runs on most computers.** Each release has ready-made builds for
+Linux, macOS, and Windows, on 64-bit Intel/AMD and ARM processors (built
+via GitHub CI processes). They come as a program and as a Python package
+(the package is uploaded to PyPI manually). The WebAssembly version does
+not depend on the processor. It runs in web browsers, from R through the
+V8 package [@v8r], and from Python through mini-racer [@miniracer],
+which includes the V8 engine [@v8engine].
+
+**Results should not depend on the computer.** The same program can
+give different numbers on two computers, for two reasons:
+
+- *The system's math functions.* Programs usually take functions such
+  as the logarithm from the operating system. On Linux, a standard
+  library for this purpose is glibc. The last digit of a result can
+  change with the version of glibc, and with the processor
+  (e.g. Intel vs. ARM).
+
+- *The compiler.* ARM processors can multiply and add in a single step,
+  which rounds the result once instead of twice, and many compilers use
+  this step whenever they can. The last digits can therefore differ from
+  those of a program that uses two separate steps.
+
+
+The Rust engine avoids both. It uses the math functions of the Rust
+library libm [@libm] and a Rust version of FFTPACK [@swarztrauber1982]
+for the fast Fourier transform. Since both are compiled into Praatfan,
+neither comes from the operating system. The Rust compiler does not
+merge a multiplication and an addition unless it is told to, and the
+engine runs the same code regardless of which instructions the processor
+offers. @sec-reproducibility shows the effect of this design choice.
+
+**Safe multicore.** The Rust engine analyzes the frames of a recording
+in parallel, on all cores unless told otherwise. The results are the
+same as with one core, to the last bit (@sec-reproducibility).
+
+# Studies: Agreement with Praat {#sec-eval}
+
+## Materials
+
+The main data set of this section is small and can be shared freely: 350
+words, 50 from each of seven languages (Arabic, English, Hebrew,
+Mandarin, Polish, Thai, and Vietnamese). The words were recorded for
+Lingua Libre (<https://lingualibre.org>) by volunteers, who released
+them under CC0. We include them with the paper at their original sample
+rates, so that the numbers we report can be recomputed. None of the
+words was used in developing Praatfan. They are isolated words, and some
+of the languages are represented by only a few speakers (only one
+speaker for Thai). We therefore use them to compare programs on real
+recordings, not to describe the languages.
+
+We also use two data sets that we cannot redistribute ourselves:
+recordings from @Hillenbrand.etal.1995, to compare both programs with
+formants measured by hand (@sec-h95), and 200 sentences from TIMIT
+[@TIMIT], to see in which sounds the programs differ (@sec-agree).
+
+## Methods
+
+We compare Praatfan and Praatfan GPL, both version 0.2.0, with Praat
+6.1.38, which we ran through Parselmouth 0.4.7 [@Parselmouth.2025]. We
+have not compared them with newer versions of Praat. Unless noted
+otherwise, both programs use Praat's default settings, except that
+formants are measured every 10 ms. The spectral measures (center of
+gravity and band energy) are taken from a 25 ms window every 20 ms.
+
+<!-- Parameters and packages. Machine-local paths go only through the project symlinks
+     (../venv, ../rlib, ../engines, ../scratch). -->
+
+```{r}
+#| label: ev-setup
+#| include: false
+library(data.table)
+library(arrow, warn.conflicts = FALSE)
+library(parallel)
+library(praatfan)
+stopifnot(packageVersion("praatfan") == "0.2.0")
+## The settings come only from this file
+Sys.unsetenv(c("PRAATFAN_COMPAT", "PRAATFAN_BACKEND"))
+library(reticulate)
+library(glue)
+
+scratch_dir <- normalizePath("../scratch", mustWork = TRUE)
+## Results are cached per file
+cache_root <- file.path(scratch_dir, "cache")
+venv_python <- normalizePath("../venv/bin/python", mustWork = TRUE)
+## Leave two cores free unless PFP_JOBS says otherwise
+n_jobs <- as.integer(Sys.getenv("PFP_JOBS", max(1L, detectCores() - 2L)))
+
+## One engine per call, named explicitly. PRAATFAN_PIPE would re-point every
+## engine at one binary.
+if (nzchar(Sys.getenv("PRAATFAN_PIPE"))) {
+    stop("PRAATFAN_PIPE is set; unset it, or engine = \"open\" may run the GPL pipe")
+}
+
+##
+## analysis parameters (every arm gets exactly these)
+##
+## Praat's own defaults; both pitch methods share them
+pitch_settings <- list(
+    time_step = 0, pitch_floor = 75, pitch_ceiling = 600,
+    voicing_threshold = 0.45, silence_threshold = 0.03,
+    octave_cost = 0.01, octave_jump_cost = 0.35, voiced_unvoiced_cost = 0.14
+)
+analysis_settings <- list(
+    ## ceiling per speaker: ceiling_male for adult men, ceiling_other otherwise
+    ## (Praat's documented convention). Part of the settings, hence of the cache key.
+    formant = list(
+        time_step = 0.01, max_num_formants = 5, window_length = 0.025,
+        pre_emphasis_from = 50, ceiling_male = 5000, ceiling_other = 5500
+    ),
+    pitch_ac = pitch_settings,
+    pitch_cc = pitch_settings, ## automatic step (0)
+    intensity = list(min_pitch = 100, time_step = 0),
+    hnr_ac = list(
+        time_step = 0.01, min_pitch = 75, silence_threshold = 0.1,
+        periods_per_window = 4.5
+    ),
+    hnr_cc = list(
+        time_step = 0.01, min_pitch = 75, silence_threshold = 0.1,
+        periods_per_window = 1.0
+    ),
+    ## Measurement times are rounded to 1 ns: the R package writes request
+    ## JSON with 15 significant digits, so an unrounded time can reach the pipe
+    ## one bit away from the value the Python arms get.
+    moments = list(window_length = 0.025, power = 2, time_digits = 9),
+    bandenergy = list(
+        window_length = 0.025, time_digits = 9,
+        bands = list(c(0, 1000), c(1000, 4000), c(4000, 8000))
+    )
+)
+
+##
+## parameter grid: one departure from the defaults at a time
+##
+## Each variant is an analysis of its own ("base@slug"), with its own cache
+## key. Labels for the tables are in setting_label.
+setting_variants <- list(
+    pitch_ac = list(
+        r50_300 = list(pitch_floor = 50, pitch_ceiling = 300),
+        r100_500 = list(pitch_floor = 100, pitch_ceiling = 500),
+        vt025 = list(voicing_threshold = 0.25),
+        st001 = list(silence_threshold = 0.01),
+        costs = list(octave_cost = 0.02, octave_jump_cost = 0.5, voiced_unvoiced_cost = 0.2),
+        step5 = list(time_step = 0.005)
+    ),
+    intensity = list(
+        mp50 = list(min_pitch = 50), mp200 = list(min_pitch = 200),
+        step5 = list(time_step = 0.005)
+    ),
+    hnr_ac = list(
+        mp50 = list(min_pitch = 50), mp150 = list(min_pitch = 150),
+        st003 = list(silence_threshold = 0.03), ppw3 = list(periods_per_window = 3)
+    ),
+    hnr_cc = list(
+        mp50 = list(min_pitch = 50), mp150 = list(min_pitch = 150),
+        st003 = list(silence_threshold = 0.03), ppw2 = list(periods_per_window = 2)
+    ),
+    formant = list(
+        ceil_m500 = list(ceiling_male = 4500, ceiling_other = 5000),
+        ceil_p500 = list(ceiling_male = 5500, ceiling_other = 6000),
+        nf4 = list(max_num_formants = 4), win50 = list(window_length = 0.05),
+        autostep = list(time_step = 0), pre100 = list(pre_emphasis_from = 100)
+    ),
+    moments = list(pow1 = list(power = 1), win10 = list(window_length = 0.01))
+)
+setting_variants$pitch_cc <- setting_variants$pitch_ac
+setting_label <- c(
+    r50_300 = "range 50–300 Hz", r100_500 = "range 100–500 Hz", vt025 = "voicing threshold 0.25",
+    st001 = "silence threshold 0.01", costs = "path costs 0.02 / 0.5 / 0.2", step5 = "time step 5 ms",
+    mp50 = "minimum pitch 50 Hz", mp200 = "minimum pitch 200 Hz", mp150 = "minimum pitch 150 Hz",
+    st003 = "silence threshold 0.03", ppw3 = "3 periods per window", ppw2 = "2 periods per window",
+    ceil_m500 = "ceiling −500 Hz (4500 / 5000)", ceil_p500 = "ceiling +500 Hz (5500 / 6000)",
+    nf4 = "4 formants", win50 = "window 50 ms", autostep = "automatic time step",
+    pre100 = "pre-emphasis from 100 Hz", pow1 = "power 1", win10 = "window 10 ms"
+)
+for (analysis in names(setting_variants)) {
+    for (variant in names(setting_variants[[analysis]])) {
+        analysis_settings[[paste0(analysis, "@", variant)]] <-
+            modifyList(analysis_settings[[analysis]], setting_variants[[analysis]][[variant]])
+    }
+}
+rm(analysis, variant)
+## "pitch_ac@vt025" is the variant vt025 of pitch_ac
+base_analysis <- function(a) sub("@.*", "", a)
+is_variant <- function(a) grepl("@", a, fixed = TRUE)
+```
+
+<!-- The data: 350 CC0 words from Lingua Libre, in ../data/lingualibre-cc0 (README there).
+     Everything else is derived from them. Defines words, recordings, analysis_cells and jobs_for. -->
+
+```{r}
+#| label: wd-setup
+#| include: false
+word_dir <- normalizePath("../data/lingualibre-cc0", mustWork = TRUE)
+language_name <- c(
+    ara = "Arabic", eng = "English", heb = "Hebrew", cmn = "Mandarin",
+    pol = "Polish", tha = "Thai", vie = "Vietnamese"
+)
+python_arms <- import_from_path("pfp_arms", path = "py")
+## utt names a recording everywhere below: its file name without the extension
+words <- fread(file.path(word_dir, "words.tsv"), quote = "", encoding = "UTF-8")[
+    , .(
+        utt = sub("\\.flac$", "", basename(file)), lang, speaker, title, sr = rate, n = samples, dur = samples / rate,
+        wav = file.path(word_dir, file)
+    )
+]
+stopifnot(nrow(words) == 350, all(file.exists(words$wav)), setequal(words$lang, names(language_name)))
+## Speaker sex is not given: every file gets the 5500 Hz ceiling.
+words[, ceiling := analysis_settings$formant$ceiling_other]
+## Studies that repeat the comparison under many conditions (settings, other
+## sample rates, transients) use 10 words per language, drawn by a fixed hash.
+words_per_language <- 10L
+words[, h := vapply(utt, function(u) substr(as.character(openssl::sha256(paste0("praatfan-sub-1", u))), 1, 16), "")]
+## Ordering by the hash is a random draw that every machine repeats exactly
+word_subset <- words[order(h), head(.SD, words_per_language), by = lang][, names(words), with = FALSE]
+words_audio_dir <- file.path(scratch_dir, "audio", "words")
+
+##
+## the same words at 16 and 8 kHz
+##
+lower_rates <- c(16000, 8000)
+## Resampled once, with scipy (resample_poly), so that all engines read the same samples
+words_lower_rates <- rbindlist(lapply(lower_rates, function(to_rate) {
+    d <- copy(word_subset)[, `:=`(
+        src = wav, wav = file.path(words_audio_dir, to_rate, paste0(utt, ".wav")),
+        corpus = paste0("words", to_rate / 1000, "k")
+    )]
+    python_arms$to_rate_float(d$src, d$wav, to_rate)
+    d[, .(corpus, utt, sr = to_rate, wav, ceiling)]
+}))
+
+##
+## a click or burst at the start (context study)
+##
+## ms 0 is a single sample; k is the height, in multiples of the file's peak
+transients <- data.table(corpus = c("wclick10", "wburst10"), ms = c(0, 10), k = c(10, 10), at = 200L)
+words_with_transient <- rbindlist(lapply(seq_len(nrow(transients)), function(i) {
+    transient <- transients[i]
+    d <- copy(word_subset)[, `:=`(
+        src = wav, wav = file.path(words_audio_dir, transient$corpus, paste0(utt, ".wav")),
+        width = pmax(1L, as.integer(transient$ms * sr / 1000))
+    )]
+    for (w in unique(d$width)) {
+        python_arms$write_clicks(d[width == w]$src, d[width == w]$wav, transient$at, w, transient$k)
+    }
+    d[, .(corpus = transient$corpus, utt, sr, wav, ceiling)]
+}))
+
+##
+## each speaker's words joined into one recording (context study)
+##
+## 48 kHz files of speakers with at least three. Every word is cut to a multiple
+## of cut_multiple samples (40 ms: a multiple of every analysis step used here), so a
+## word's frames fall on the list's frame times; tail_samples more samples at the
+## end of each keep the frame counts off exact rounding ties.
+cut_multiple <- 1920L
+tail_samples <- 700L
+joined_words <- words[sr == 48000][order(lang, speaker, utt)][, if (.N >= 3) .SD, by = .(lang, speaker)]
+## L: length after the cut; o: where the word starts in the joined recording
+joined_words[, L := n - n %% cut_multiple]
+joined_words[, o := cumsum(L) - L, by = .(lang, speaker)]
+joined_words[, list_id := as.character(glue(
+    "{lang}_s{number}",
+    lang = lang, number = formatC(rleid(speaker), width = 2, flag = "0")
+)), by = lang]
+joined_words[, chunk := file.path(words_audio_dir, "wchunk2", paste0(utt, ".wav"))]
+joined_recordings <- joined_words[
+    , .(wav = file.path(words_audio_dir, "wlist2", paste0(list_id[1], ".wav"))),
+    by = .(utt = list_id)
+]
+for (recording in joined_recordings$utt) {
+    x <- joined_words[list_id == recording]
+    python_arms$write_list(x$wav, x$L, joined_recordings[utt == recording]$wav, x$chunk, tail_samples)
+}
+
+## Every sound the engines read, one row each; corpus says which study it belongs to
+recordings <- rbind(
+    words[, .(corpus = "words", utt, sr, wav, ceiling)], words_lower_rates, words_with_transient,
+    joined_words[, .(corpus = "wchunk2", utt, sr, wav = chunk, ceiling)],
+    joined_recordings[, .(corpus = "wlist2", utt, sr = 48000, wav, ceiling = analysis_settings$formant$ceiling_other)]
+)
+setkey(recordings, corpus, sr, utt)
+stopifnot(all(file.exists(recordings$wav)))
+
+##
+## which data each analysis runs on
+##
+track_analyses <- c("pitch_ac", "pitch_cc", "intensity", "hnr_ac", "hnr_cc", "formant")
+cells_with <- function(corpus_name) unique(recordings[corpus %in% corpus_name, .(corpus, sr)])
+## A cell is one corpus at one sample rate. Only the tracks run on the altered sounds;
+## formants are not part of the context study.
+analysis_cells <- setNames(lapply(names(analysis_settings), function(analysis_name) {
+    if (analysis_name == "formant") {
+        cells_with(c("words", "words16k", "words8k"))
+    } else if (analysis_name %in% track_analyses) {
+        cells_with(unique(recordings$corpus))
+    } else {
+        cells_with("words")
+    }
+}), names(analysis_settings))
+## Spectral measures: a 25 ms window every 20 ms, wholly inside the file
+window_times <- words[
+    , .(times = list(round(seq(0.025, dur - 0.025, by = 0.02), analysis_settings$moments$time_digits))),
+    by = utt
+]
+## The files an analysis runs on, with its formant ceiling or measurement times
+jobs_for <- function(analysis) {
+    jobs <- recordings[analysis_cells[[analysis]], on = .(corpus, sr)]
+    ## Variants would multiply the run time, so they use the subset
+    if (is_variant(analysis)) jobs <- jobs[utt %in% word_subset$utt]
+    if (base_analysis(analysis) %in% c("moments", "bandenergy")) jobs <- merge(jobs, window_times, by = "utt")
+    if (base_analysis(analysis) == "formant") jobs[, ceiling := analysis_settings[[analysis]]$ceiling_other]
+    jobs[, .(corpus, utt, sr, wav, ceiling, times = if ("times" %in% names(jobs)) times else NULL)]
+}
+```
+
+<!-- Engine arms, per-file cache, loading. Runs every enabled arm. -->
+
+```{r}
+#| label: ev-arms
+#| include: false
+##
+## pipe arms (R package): engine named in every call
+##
+## Pin each engine's binary by sha256. An engine without a pin (or with the
+## wrong binary) is skipped, so a missing release never yields fake numbers.
+engine_sha256 <- c(
+    gpl = "af529f34b0a282d5d095aac935437896c10ac458a0d4452d9e6681eb803a3275", ## v0.2.0 release
+    open = "3c1a0a2ecc9350fda28ed4afcf7d3ba34bc4cc776415ff9920509c9d0c397e5d" ## v0.2.0 release
+)
+## Ccp is the open engine again, asked for Praat's own values (compat = "praat").
+## The default arm passes "default", so no session setting can switch it.
+arm_engine <- c(G = "gpl", Crs = "open", Ccp = "open")
+arm_compat <- c(G = "default", Crs = "default", Ccp = "praat")
+## compat changes nothing in these, so the Ccp arm does not run them
+unaffected_by_compat <- "moments"
+engine_binary <- function(engine) praatfan:::.pf_pipe_bin(praatfan:::.pf_engine_of(engine))
+## Which binary would run, or NULL if there is none
+engine_id <- function(engine, arm = names(arm_engine)[arm_engine == engine][1]) {
+    b <- tryCatch(engine_binary(engine), error = function(err) NA_character_)
+    if (is.na(b) || !file.exists(b)) {
+        return(NULL)
+    }
+    list(
+        arm = arm, engine = engine, bin = b,
+        sha256 = as.vector(unclass(as.character(openssl::sha256(file(b))))),
+        version_line = system2(b, "--version", stdout = TRUE)
+    )
+}
+engine_enabled <- function(engine) {
+    engine_details <- engine_id(engine)
+    !is.null(engine_details) && !is.na(engine_sha256[[engine]]) && engine_details$sha256 == engine_sha256[[engine]] &&
+        grepl(paste0("praatfan-", engine, "-pipe"), engine_details$version_line, fixed = TRUE)
+}
+
+## An analysis in the form the pipe engines expect
+request_for <- function(analysis, ceiling = NULL, times = NULL) {
+    settings <- analysis_settings[[analysis]]
+    switch(base_analysis(analysis),
+        formant = list(c(
+            list(type = "formant_burg", max_formant_hz = ceiling),
+            settings[setdiff(names(settings), c("ceiling_male", "ceiling_other"))]
+        )),
+        pitch_ac = list(c(list(type = "pitch_ac"), settings)),
+        pitch_cc = list(c(list(type = "pitch_cc"), settings)),
+        intensity = list(c(list(type = "intensity"), settings)),
+        hnr_ac = list(c(list(type = "harmonicity_ac"), settings)),
+        hnr_cc = list(c(list(type = "harmonicity_cc"), settings)),
+        moments = list(list(
+            type = "spectral_moments", times = I(times),
+            window_length = settings$window_length, power = settings$power
+        )),
+        bandenergy = lapply(settings$bands, function(b) {
+            list(
+                type = "band_energy", times = I(times),
+                f_min = b[1], f_max = b[2], window_length = settings$window_length
+            )
+        })
+    )
+}
+
+## One file through one engine, as a table with a row per frame. Praat's conventions for
+## "no value" (0 Hz, null) become NA.
+engine_frames <- function(analysis, wav, engine, ceiling = NULL, times = NULL, compat = "default") {
+    reply <- pf_analyze(wav, request_for(analysis, ceiling, times), engine = engine, compat = compat)
+    if (compat == "praat") stopifnot(identical(reply$compat, "praat")) ## the engine echoes it
+    x <- reply$results
+    ## JSON null arrives as NULL, which unlist() would silently drop
+    num <- function(v) as.numeric(unlist(lapply(v, function(z) if (is.null(z)) NA else z)))
+    out <- switch(base_analysis(analysis),
+        formant = {
+            d <- data.table(t = num(x[[1]]$times))
+            ## fewer than 5 formants requested: the missing slots are NA
+            or_missing <- function(v) if (length(v) || !nrow(d)) v else NA_real_
+            for (number in 1:5) d[[paste0("F", number)]] <- or_missing(num(x[[1]][[paste0("F", number)]]))
+            for (number in 1:5) d[[paste0("B", number)]] <- or_missing(num(x[[1]][[paste0("B", number)]]))
+            d
+        },
+        pitch_ac = ,
+        pitch_cc = {
+            f0 <- num(x[[1]]$frequencies)
+            f0[!is.na(f0) & f0 <= 0] <- NA
+            data.table(t = num(x[[1]]$times), f0 = f0, strength = num(x[[1]]$strengths))
+        },
+        intensity = ,
+        hnr_ac = ,
+        hnr_cc = data.table(t = num(x[[1]]$times), value = num(x[[1]]$values)),
+        moments = data.table(
+            t = num(x[[1]]$times), cog = num(x[[1]]$center_of_gravity),
+            sd = num(x[[1]]$standard_deviation), skew = num(x[[1]]$skewness),
+            kurt = num(x[[1]]$kurtosis)
+        ),
+        bandenergy = {
+            d <- data.table(t = num(x[[1]]$times))
+            for (i in seq_along(x)) {
+                b <- analysis_settings[[analysis]]$bands[[i]]
+                d[[glue("be_{b[1]}_{b[2]}")]] <- num(x[[i]]$values)
+            }
+            d
+        }
+    )
+    attr(out, "reply_version") <- reply$version
+    out
+}
+
+## "{cell}" template -> directory, vectorized over cells
+cell_dir <- function(template, cell) {
+    parts <- strsplit(template, "{cell}", fixed = TRUE)[[1]]
+    paste0(parts[1], cell, parts[2])
+}
+## Parameters that determine a unit's output = analysis_settings[[analysis]], plus for the
+## point measures a hash of every measurement time, so that a change of times
+## (or of the phone labels they come from) gives a new cache directory.
+effective_settings <- function(analysis) {
+    settings <- analysis_settings[[analysis]]
+    if (base_analysis(analysis) %in% c("moments", "bandenergy")) {
+        jobs <- jobs_for(analysis)
+        settings$times_sha <- as.character(openssl::sha256(as.character(jsonlite::toJSON(
+            list(utt = paste(jobs$corpus, jobs$utt), times = jobs$times),
+            digits = I(17)
+        ))))
+    }
+    settings
+}
+## The names and values given here are hashed, so renaming an argument loses the cache
+cache_key <- function(...) {
+    substr(as.character(openssl::sha256(as.character(
+        jsonlite::toJSON(list(...), auto_unbox = TRUE, digits = NA)
+    ))), 1, 12)
+}
+
+run_engine_arm <- function(arm, analysis) {
+    engine <- arm_engine[[arm]]
+    compat_mode <- arm_compat[[arm]]
+    engine_details <- engine_id(engine, arm)
+    ## compat enters the key only when set, so the default arms keep their keys
+    key_parts <- list(analysis = analysis, sha = engine_details$sha256, params = effective_settings(analysis), schema = 2)
+    if (compat_mode != "default") key_parts$compat <- compat_mode
+    template <- file.path(cache_root, analysis, "{cell}", arm, do.call(cache_key, key_parts))
+    jobs <- jobs_for(analysis)
+    if (arm == "Ccp") jobs <- jobs[corpus == "words"] ## compat: the words as recorded only (sec-compat)
+    ## sub()/gsub() use only the first replacement, so split the template instead
+    jobs[, out := file.path(cell_dir(template, paste0(corpus, "_", sr)), paste0(utt, ".parquet"))]
+    ## Longest files first, so that no core is left with a long one at the end
+    todo <- jobs[!file.exists(out)][order(-file.size(wav))]
+    ## One thread per engine: the files already run in parallel
+    Sys.setenv(RAYON_NUM_THREADS = "1")
+    results <- mclapply(seq_len(nrow(todo)), function(i) {
+        job <- todo[i]
+        frames <- engine_frames(analysis, job$wav, engine, job$ceiling,
+            if ("times" %in% names(job)) job$times[[1]],
+            compat = compat_mode
+        )
+        table_out <- arrow_table(frames)
+        table_out$metadata$pfp <- as.character(jsonlite::toJSON(c(engine_details, list(
+            compat = compat_mode, reply_version = attr(frames, "reply_version"), analysis = analysis, corpus = job$corpus,
+            utt = job$utt, sr = job$sr, ceiling = job$ceiling, params = analysis_settings[[analysis]]
+        )), auto_unbox = TRUE))
+        dir.create(dirname(job$out), recursive = TRUE, showWarnings = FALSE)
+        ## Write, then rename: an interrupted run leaves no half-written file in the cache
+        temporary_file <- file.path(dirname(job$out), paste0(".tmp.", Sys.getpid(), ".", basename(job$out)))
+        write_parquet(table_out, temporary_file)
+        file.rename(temporary_file, job$out)
+    }, mc.cores = n_jobs, mc.preschedule = FALSE)
+    bad <- vapply(results, inherits, NA, "try-error")
+    if (any(bad)) stop(sum(bad), " ", arm, "/", analysis, " units failed: ", results[[which(bad)[1]]])
+    template
+}
+
+##
+## python arms (reticulate): R = parselmouth, Cpy = pure-Python praatfan
+##
+## Cpy runs only when praatfan is the pinned release (python_backend_sha256).
+## sha256 over the installed praatfan package files (pfp_arms.ident), from the
+## v0.2.0 release wheel (wheel sha256 in the release SHA256SUMS).
+python_backend_sha256 <- "0e3518b20ccbb8e0c031b53a2d79a38dc39de81bb6c7bd4cf31a5d26e0275f3f"
+## The Python side keeps its own cache, laid out in the same way
+run_python_arm <- function(arm, analysis) {
+    jobs <- jobs_for(analysis)
+    times_by_word <- NULL
+    if ("times" %in% names(jobs)) times_by_word <- setNames(jobs$times, paste0(jobs$corpus, "/", jobs$utt))
+    jobs <- as.data.frame(jobs[, .(corpus, utt, sr, wav, ceiling)])
+    python_arms$run(
+        arm, analysis, jobs, effective_settings(analysis),
+        cache_root, venv_python, n_jobs, times_by_word
+    )[[1]]
+}
+## Praat always runs; the pure-Python backend only if it is the pinned release
+python_arm_enabled <- function(arm) {
+    if (arm == "R") {
+        return(TRUE)
+    }
+    !is.na(python_backend_sha256) && identical(python_arms$ident("Cpy")$sha256, python_backend_sha256)
+}
+
+##
+## run everything that is enabled; cache_template[[analysis]][[arm]] = its files
+##
+analyses <- names(analysis_settings)
+arms_enabled <- c(
+    R = TRUE, G = engine_enabled("gpl"), Crs = engine_enabled("open"),
+    Ccp = engine_enabled("open"), Cpy = python_arm_enabled("Cpy")
+)
+cache_template <- setNames(lapply(analyses, function(a) {
+    d <- list()
+    for (arm in names(arms_enabled)[arms_enabled]) {
+        if (arm == "Ccp" && (is_variant(a) || base_analysis(a) %in% unaffected_by_compat)) next
+        d[[arm]] <- if (arm %in% names(arm_engine)) run_engine_arm(arm, a) else run_python_arm(arm, a)
+    }
+    d
+}), analyses)
+```
+
+```{r}
+#| label: ev-load
+#| include: false
+## Each cell is read once and kept; callers get a copy they may modify.
+.loaded_cells <- new.env()
+load_cell <- function(analysis, arm, corpus_name, rate) {
+    cell_name <- paste(analysis, arm, corpus_name, rate)
+    if (is.null(.loaded_cells[[cell_name]])) .loaded_cells[[cell_name]] <- read_cell(analysis, arm, corpus_name, rate)
+    copy(.loaded_cells[[cell_name]])
+}
+## Opening one file per word is most of the render time, so the files of a cell are also kept
+## together in one file. Its name depends on the cell's directory, which names the engine and
+## the settings, and on the words; the comparisons themselves are never saved.
+read_cell <- function(analysis, arm, corpus_name, rate) {
+    cell_path <- cell_dir(cache_template[[analysis]][[arm]], paste0(corpus_name, "_", rate))
+    words_wanted <- jobs_for(analysis)[corpus == corpus_name & sr == rate]$utt
+    ## e.g. no 96 kHz word in a subset
+    if (!length(words_wanted)) {
+        return(data.table())
+    }
+    files <- file.path(cell_path, paste0(words_wanted, ".parquet"))
+    stopifnot(all(file.exists(files)))
+    combined_file <- file.path(cache_root, "combined", paste0(cache_key(
+        cell = sub(cache_root, "", cell_path, fixed = TRUE), words = words_wanted
+    ), ".parquet"))
+    ## A word file written later than the combined one means that it is out of date
+    if (file.exists(combined_file) && all(file.mtime(files) <= file.mtime(combined_file))) {
+        return(as.data.table(read_parquet(combined_file)))
+    }
+    cell <- rbindlist(lapply(seq_along(files), function(i) {
+        as.data.table(read_parquet(files[i]))[, `:=`(utt = words_wanted[i], frame = .I)]
+    }))
+    dir.create(dirname(combined_file), showWarnings = FALSE, recursive = TRUE)
+    temporary_file <- paste0(combined_file, ".tmp.", Sys.getpid())
+    write_parquet(cell, temporary_file)
+    file.rename(temporary_file, combined_file)
+    cell
+}
+## frame grid of two arms, per file
+grid_check <- function(arm_frames, praat_frames) {
+    grid <- merge(arm_frames[, .(nx = .N, t1 = t[1], tn = t[.N]), by = utt],
+        praat_frames[, .(nx = .N, t1 = t[1], tn = t[.N]), by = utt],
+        by = "utt", suffixes = c("_a", "_r")
+    )
+    grid[, ok := nx_a == nx_r & abs(t1_a - t1_r) < 1e-9 & abs(tn_a - tn_r) < 1e-9]
+    grid
+}
+## every enabled arm vs R; Ccp only in sec-compat
+compared_arms <- setdiff(names(arms_enabled)[arms_enabled], c("R", "Ccp"))
+```
+
+{{< include core-metrics.qmd >}}
+
+```{r}
+#| label: ag-compare
+#| include: false
+analysis_label <- c(
+    pitch_ac = "pitch (ac)", pitch_cc = "pitch (cc)", intensity = "intensity", hnr_ac = "HNR (ac)",
+    hnr_cc = "HNR (cc)", formant = "formants", moments = "CoG"
+)
+## All the sample rates of one corpus together
+load_words <- function(analysis_name, arm, corpus_name = "words") {
+    cells <- analysis_cells[[analysis_name]][corpus == corpus_name]
+    rbindlist(lapply(cells$sr, function(rate) load_cell(analysis_name, arm, corpus_name, rate)), fill = TRUE)
+}
+## Praat's voicing, for the formant frames: nearest pitch (ac) frame voiced
+praat_voicing <- rbindlist(lapply(c("words", "words16k", "words8k"), function(corpus_name) {
+    load_words("pitch_ac", "R", corpus_name)[, .(corpus = corpus_name, utt, t, f0)]
+}))
+voiced_only <- function(frames, corpus_name) {
+    nearest_f0 <- praat_voicing[corpus == corpus_name][frames, on = .(utt, t), roll = "nearest", x.f0]
+    frames[!is.na(nearest_f0)]
+}
+## Changes its argument in place, as := does
+count_formants <- function(frames) frames[, n := rowSums(!is.na(cbind(F1, F2, F3, F4, F5)))]
+## An arm's frames next to Praat's. Files whose frame grids differ are counted and left
+## out, since their frames cannot be paired one to one.
+paired_frames <- function(analysis_name, arm, corpus_name = "words", only = NULL) {
+    arm_frames <- load_words(analysis_name, arm, corpus_name)
+    praat_frames <- load_words(analysis_name, "R", corpus_name)
+    if (!is.null(only)) {
+        arm_frames <- arm_frames[utt %in% only]
+        praat_frames <- praat_frames[utt %in% only]
+    }
+    grid <- grid_check(arm_frames, praat_frames)
+    arm_frames <- arm_frames[utt %in% grid[ok == TRUE]$utt]
+    praat_frames <- praat_frames[utt %in% grid[ok == TRUE]$utt]
+    if (base_analysis(analysis_name) == "formant") {
+        count_formants(arm_frames)
+        count_formants(praat_frames)
+        ## Filtering one side is enough: the merge drops the rest of the other
+        praat_frames <- voiced_only(praat_frames, corpus_name)
+    }
+    merged <- merge(arm_frames, praat_frames, by = c("utt", "frame"), suffixes = c("_a", "_r"))
+    merged[, lang := substr(utt, 1, 3)]
+    list(m = merged, grid_bad = sum(!grid$ok), files = nrow(grid))
+}
+## One row of an agreement table; with by_lang, one per language
+agreement_row <- function(analysis_name, arm, corpus_name = "words", by_lang = FALSE, only = NULL) {
+    pair <- paired_frames(analysis_name, arm, corpus_name, only)
+    base <- base_analysis(analysis_name)
+    id <- data.table(analysis = base, arm = arm, files = pair$files, grid_bad = pair$grid_bad)
+    if (!by_lang) {
+        return(cbind(id, frames = nrow(pair$m), pg_metrics(base, pair$m)))
+    }
+    pair$m[, cbind(id, frames = .N, pg_metrics(base, .SD)), by = lang]
+}
+## One row per analysis and compared arm
+agreement_rows <- function(analyses, ...) {
+    rbindlist(lapply(analyses, function(analysis_name) {
+        rbindlist(lapply(compared_arms, function(arm) agreement_row(analysis_name, arm, ...)))
+    }))
+}
+agreement_analyses <- c(track_analyses, "moments")
+agreement <- agreement_rows(agreement_analyses)
+```
+
+```{r}
+#| label: ag-spectral
+#| include: false
+spectral_measures <- list(
+    moments = c(cog = "center of gravity", sd = "standard deviation", skew = "skewness", kurt = "kurtosis"),
+    bandenergy = setNames(
+        vapply(analysis_settings$bandenergy$bands, function(b) glue("energy {b[1]}-{b[2]} Hz"), ""),
+        vapply(analysis_settings$bandenergy$bands, function(b) glue("be_{b[1]}_{b[2]}"), "")
+    )
+)
+```
+
+```{r}
+#| label: main-agreement
+#| include: false
+## Relative difference from Praat in band energy, all bands pooled
+band_energy_differences <- function(arm) {
+    merged <- paired_frames("bandenergy", arm)$m
+    difference <- unlist(lapply(names(spectral_measures$bandenergy), function(band) {
+        rel(merged[[paste0(band, "_a")]], merged[[paste0(band, "_r")]])
+    }))
+    difference[is.finite(difference)]
+}
+## The measures of the short tables. Differences in Hz are ratios, shown in percent; the others
+## are in dB. The band energies are pooled.
+band_columns <- names(spectral_measures$bandenergy)
+short_measures <- list(
+    list(measure = "pitch (ac)", analysis = "pitch_ac", columns = "f0", unit = "%"),
+    list(measure = "pitch (cc)", analysis = "pitch_cc", columns = "f0", unit = "%"),
+    list(measure = "intensity", analysis = "intensity", columns = "value", unit = "dB"),
+    list(measure = "HNR (ac)", analysis = "hnr_ac", columns = "value", unit = "dB"),
+    list(measure = "HNR (cc)", analysis = "hnr_cc", columns = "value", unit = "dB"),
+    list(measure = "F1", analysis = "formant", columns = "F1", unit = "%"),
+    list(measure = "F2", analysis = "formant", columns = "F2", unit = "%"),
+    list(measure = "F3", analysis = "formant", columns = "F3", unit = "%"),
+    list(measure = "center of gravity", analysis = "moments", columns = "cog", unit = "%"),
+    list(measure = "band energy", analysis = "bandenergy", columns = band_columns, unit = "dB")
+)
+names(short_measures) <- vapply(short_measures, \(x) x$measure, "")
+## On this scale differences can be subtracted and divided by an SD. Praat's stand-ins for
+## "no value" (-200 dB in HNR, -300 dB in intensity) count as no value.
+on_scale <- function(x, measure) {
+    if (measure$unit == "%") return(log(ifelse(x > 0, x, NA)))
+    if (measure$analysis == "bandenergy") x <- 10 * log10(x)
+    ifelse(is.finite(x) & x > -199.999, x, NA)
+}
+## How much Praat's value varies within a speaker, in voiced frames. Always from the 350 words
+## at the default settings, so that every table uses the same yardstick.
+within_speaker_sd <- function(column, measure) {
+    frames <- voiced_only(load_words(measure$analysis, "R"), "words")
+    values <- data.table(
+        x = on_scale(frames[[column]], measure),
+        speaker = words[match(frames$utt, utt), paste(lang, speaker)]
+    )[!is.na(x)]
+    values[, sqrt(sum((x - ave(x, speaker))^2) / (.N - uniqueN(speaker)))]
+}
+speaker_sd <- lapply(short_measures, \(measure) {
+    vapply(measure$columns, within_speaker_sd, 0, measure = measure)
+})
+## Differences between an arm and Praat, one row per frame and column
+frame_differences <- function(measure, arm = "Crs", setting = NULL, ...) {
+    analysis_name <- paste(c(measure$analysis, setting), collapse = "@")
+    merged <- paired_frames(analysis_name, arm, ...)$m
+    rbindlist(lapply(measure$columns, \(column) {
+        arm_value <- on_scale(merged[[paste0(column, "_a")]], measure)
+        praat_value <- on_scale(merged[[paste0(column, "_r")]], measure)
+        data.table(
+            utt = merged$utt, t = merged$t_r, lang = merged$lang,
+            one_only = is.na(arm_value) != is.na(praat_value),
+            difference = arm_value - praat_value,
+            in_sd = abs(arm_value - praat_value) / speaker_sd[[measure$measure]][[column]]
+        )
+    }))
+}
+## A difference on the scale above, in the unit the reader sees
+in_unit <- function(difference, measure) {
+    if (measure$unit == "%") 100 * (exp(abs(difference)) - 1) else abs(difference)
+}
+## Two digits are enough to compare sizes; what is only rounding error is shown as such
+short_number <- function(x) ifelse(x < 1e-4, "<0.0001", formatC(signif(x, 2), format = "fg", digits = 2))
+short_sd <- function(x) ifelse(x < 5e-4, "<0.001", decimals(x, 3))
+p95 <- function(x) quantile(x, .95, names = FALSE, na.rm = TRUE)
+short_agreement <- function(arm) {
+    rbindlist(lapply(short_measures, \(measure) {
+        frame_differences(measure, arm = arm)[, .(
+            measure = measure$measure, unit = measure$unit, n = .N, one_only = mean(one_only),
+            median = in_unit(median(abs(difference), na.rm = TRUE), measure),
+            p95 = in_unit(p95(abs(difference)), measure), p95_sd = p95(in_sd),
+            largest = in_unit(max(abs(difference), na.rm = TRUE), measure), largest_sd = max(in_sd, na.rm = TRUE)
+        )]
+    }))
+}
+main_agreement <- short_agreement("Crs")
+gpl_main_agreement <- short_agreement("G")
+## For the text: where the differences in HNR (cc) are
+hnr_cc <- frame_differences(short_measures[["HNR (cc)"]])[!is.na(difference)]
+hnr_cc[, voiced := !is.na(praat_voicing[corpus == "words"][hnr_cc, on = .(utt, t), roll = "nearest", x.f0])]
+hnr_cc_over_1 <- hnr_cc[, .(share = mean(abs(difference) > 1)), by = voiced]
+## Written by scripts/hnr_cc_limit.py: the same comparison with other limits in place of 600 Hz
+## (0 stands for half the sample rate). Its 600 Hz rows must be the HNR (cc) of the main table.
+hnr_cc_limit <- fread("../results/hnr_cc_limit.csv")
+stopifnot(hnr_cc_limit[limit_hz == 600 & voicing == "all", abs(over_1_db - hnr_cc[, mean(abs(difference) > 1)])] < 1e-4)
+## The text says that Praatfan's value is then almost always the lower one
+stopifnot(hnr_cc[abs(difference) > 1, mean(difference < 0)] > .95)
+## The same script, by language
+hnr_cc_limit_by_language <- fread("../results/hnr_cc_limit_by_language.csv")
+## Written by scripts/hnr_cc_timit.py: HNR (cc) by type of sound, in 200 sentences of TIMIT
+hnr_cc_timit <- fread("../results/hnr_cc_timit.csv")[voicing == "unvoiced"]
+## Written by scripts/h95_pitch.py: Praat's pitch in the recordings of Hillenbrand et al.
+## (1995). The ceiling is raised from 600 to 1000 Hz, so that higher values were possible
+children_pitch <- fread("../results/h95_pitch.csv")[group == "children" & ceiling_hz == 1000]
+## The text says that no voiced frame in a vowel is above 600 Hz
+stopifnot(children_pitch$vowel_frames_over_600 == 0)
+## The text says that Praatfan's value is almost always the lower one in sibilants
+stopifnot(hnr_cc_timit[sound == "sibilant", lower / over_1_db] > .99)
+## For the text: the languages one by one
+p95_by_language <- rbindlist(lapply(short_measures[c("pitch (ac)", "HNR (cc)")], \(measure) {
+    frame_differences(measure)[, .(measure = measure$measure, p95 = in_unit(p95(abs(difference)), measure)), by = lang]
+}))
+## Its 600 Hz rows must match the main comparison
+stopifnot(p95_by_language[measure == "HNR (cc)"][
+    hnr_cc_limit_by_language[limit_hz == 600], on = "lang", max(abs(p95 - p95_db))] < 0.01)
+stopifnot(gpl_main_agreement[, max(largest_sd)] < 1e-6)
+gpl_agreement <- agreement[arm == "G"]
+## The text says praatfan-gpl agrees everywhere; stop if a rerun changes that
+stopifnot(gpl_agreement[, all(within == 1)], gpl_agreement[, all(disagree == 0)])
+## The text says the two praatfan backends give the same figures
+backend_gap <- merge(agreement[arm == "Crs"], agreement[arm == "Cpy"],
+    by = "analysis", suffixes = c("_rust", "_python")
+)[
+    , max(abs(within_rust - within_python), abs(disagree_rust - disagree_python))
+]
+stopifnot(backend_gap < 5e-5)
+```
+
+```{r include=FALSE}
+## Numbers in the text below
+largest_p95_sd <- decimals(main_agreement[!startsWith(measure, "HNR"), max(p95_sd)], 2)
+hnr_ac_p95_sd <- decimals(main_agreement[measure == "HNR (ac)", p95_sd], 2)
+within_1_db <- hnr_cc_over_1[, .(voiced, percent = glue("{share}%", share = decimals(100 * (1 - share), 0)))]
+voiced_within_1_db <- within_1_db[voiced == TRUE, percent]
+unvoiced_within_1_db <- within_1_db[voiced == FALSE, percent]
+sibilant_share <- hnr_cc_timit[, glue("{share}%",
+    share = decimals(100 * sum(over_1_db[sound == "sibilant"]) / sum(over_1_db), 0)
+)]
+over_1_db_in_sibilants <- hnr_cc_timit[sound == "sibilant", glue("{share}%",
+    share = decimals(100 * over_1_db / both, 0)
+)]
+over_1_db_elsewhere <- hnr_cc_timit[sound != "sibilant", glue("{share}%",
+    share = decimals(100 * sum(over_1_db) / sum(both), 0)
+)]
+## The same with Praat's limit in place of 600 Hz
+over_1_db_in_sibilants_praat_limit <- hnr_cc_timit[sound == "sibilant", glue("{share}%",
+    share = decimals(100 * over_1_db_praat_limit / both_praat_limit, 0)
+)]
+over_1_db_elsewhere_praat_limit <- hnr_cc_timit[sound != "sibilant", glue("{share}%",
+    share = decimals(100 * sum(over_1_db_praat_limit) / sum(both_praat_limit), 0)
+)]
+p95_with_limit <- function(limit, frames_used = "all") {
+    short_number(hnr_cc_limit[limit_hz == limit & voicing == frames_used, p95_db])
+}
+pitch_language_range <- p95_by_language[measure == "pitch (ac)", glue(
+    "{lowest} and {highest}%",
+    lowest = short_number(min(p95)), highest = short_number(max(p95))
+)]
+hnr_cc_language_range <- p95_by_language[measure == "HNR (cc)", glue(
+    "{lowest} and {highest} dB",
+    lowest = decimals(min(p95), 1), highest = decimals(max(p95), 1)
+)]
+hnr_cc_language_range_nyquist <- hnr_cc_limit_by_language[limit_hz == 0, glue(
+    "{lowest} and {highest} dB",
+    lowest = decimals(min(p95_db), 1), highest = decimals(max(p95_db), 1)
+)]
+files_left_out <- agreement[analysis == "formant" & arm == "Crs", grid_bad]
+```
+
+## Results with default settings {#sec-agree}
+
+@tbl-main-agreement compares Praatfan with Praat, frame by frame, both
+using their default settings. To put the size of the differences in
+context, the table also reports them in standard deviations (SD). The
+standard deviation is that of Praat's own values across voiced frames of
+the same speaker, so a difference of 0.01 SD is a hundredth of the
+variation that is normally found within a speaker.
+
+Praatfan GPL gives the same results as Praat (@tbl-main-gpl). The two
+agree on which frames have a value, and even the largest difference
+is on the scale of a rounding error. This also serves as a sanity check
+for the comparison itself: the differences in @tbl-main-agreement
+follow from the different implementation of Praatfan, not from the
+comparison method.
+
+Praatfan differs slightly from Praat, in part deliberately (@sec-diff).
+For all measures except harmonicity, 95% of the differences are below
+`r largest_p95_sd` SD. Like Praat, Praatfan can compute harmonicity in
+two ways: by autocorrelation, HNR (ac), and by cross-correlation, HNR
+(cc). For HNR (ac), 95% of the differences are below `r hnr_ac_p95_sd`
+SD. HNR (cc) differs more, but mainly in unvoiced frames (this follows
+Praat's terminology: these are frames for which pitch is not detected
+for any reason, including low intensity). Among the frames where both
+give a value, the two programs are within 1 dB of each other in
+`r voiced_within_1_db` of the voiced frames, but in only
+`r unvoiced_within_1_db` of the unvoiced ones. Where they are further
+apart, Praatfan's value is almost always the lower one.
+
+This happens because the two programs search different ranges of
+periods. HNR depends on how well the sound matches a copy of itself,
+shifted by one period, so the algorithm attempts to fit different
+periods. In HNR (cc), Praat fits periods down to two samples (half the
+sample rate, the Nyquist frequency), which is also the limit in
+@Boersma.1993.acf, but Praatfan stops at 600 Hz (the same as Praat's
+default ceiling for measuring pitch). We first kept this limit because
+it seemed to match Praat better in an early test. The comparison below
+shows the opposite, but we now keep it because we find it more plausible
+for ordinary speech. When speakers read a passage in a neutral voice,
+their highest pitch was on average about 220 Hz for men and 360 Hz for
+women [@Keating.Kuo.2012, Fig. 5]. In exclamations it was higher, but
+still at most about 500 Hz on average (their fig. 3). Children's pitch
+in single words is far below 600 Hz too: we measured the children's
+vowel tokens in @Hillenbrand.etal.1995 with Praat, with a pitch ceiling
+of 1000 Hz. None of the
+`r format(children_pitch$vowel_frames, big.mark = ",")` voiced frames in the
+vowels were above 600 Hz, and 99.9% were below
+`r ceiling(children_pitch$vowel_frames_p99_9)` Hz. It is not that
+speakers do not naturally produce higher pitch: @Keating.Kuo.2012 report
+averages above 600 Hz in rising pitch sweeps, and when English speakers
+acted out character voices in a story.
+
+Though the 600 Hz limit is currently hard-coded, and callers cannot
+change it, we changed it to see whether doing so would close the gap
+between Praat and Praatfan (@tbl-main-limit). The higher the limit,
+the closer Praatfan is to Praat. With Praatfan's 600 Hz limit, 95% of
+the differences are within `r p95_with_limit(600)` dB, but at Praat's
+limit they are within `r p95_with_limit(0)` dB. In voiced frames the
+differences are much smaller to begin with: within
+`r p95_with_limit(600, "voiced")` dB with the 600 Hz limit, and
+`r p95_with_limit(0, "voiced")` dB with Praat's. In later versions of
+Praatfan the limit will be a setting callers can change, with 600 Hz as
+the default.
+
+We suspected that the differences that follow from high frequencies are
+about loud fricatives, and indeed, it seems that many of the unvoiced
+frames that differ between Praat and Praatfan are in sibilants. We used
+data from 200 TIMIT sentences [@TIMIT]. Of the unvoiced frames 
+that differ by more than 1 dB, `r sibilant_share` are in [s], [ʃ], [z],
+or [ʒ]. Among the unvoiced frames where both programs give a value,
+`r over_1_db_in_sibilants` differ by more than 1 dB in these sounds, and
+`r over_1_db_elsewhere` in all others. When Praatfan uses Praat's limit
+instead of 600 Hz, only `r over_1_db_in_sibilants_praat_limit` and
+`r over_1_db_elsewhere_praat_limit` do, so the limit explains much of
+the difference between the programs, but not all of it. The noise of a
+sibilant is not periodic, but it does correlate with itself when shifted
+by a very short time, shorter than the period of human pitch.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-agreement
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: "Differences between Praatfan and Praat with default settings, on 350 words at their own sample rates. *One only*: frames where only one program gives a value (for pitch, calls the frame voiced). *Median*: half of the differences are smaller than this, ignoring their sign, among the frames where both programs give a value. *95%*: 95% of them are smaller than this. *95% (SD)*: the same as *95%*, in within-speaker standard deviations (of log values for frequencies). *ac*: autocorrelation; *cc*: cross-correlation. Formants: only frames that Praat calls voiced, with a 5500 Hz ceiling. Band energy: three frequency bands together, each counted as a frame."
+with_unit <- function(x, unit) paste0(short_number(x), ifelse(unit == "%", "%", " dB"))
+main_agreement[, .(
+    Measure = measure, Frames = n, `One only` = paste0(pct(one_only), "%"),
+    Median = with_unit(median, unit), `95%` = with_unit(p95, unit), `95% (SD)` = short_sd(p95_sd)
+)] |>
+    knitr::kable(align = "lrrrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+In another set of comparisons, rather than changing the settings, we
+compared the same measures separately for each language in the sample.
+As in the *95%* column of @tbl-main-agreement, we looked for the value
+under which 95% of the differences are found. For pitch (ac) this value
+is similar across languages, between `r pitch_language_range`. For HNR
+(cc) it varies more, between `r hnr_cc_language_range`. This too is
+mostly due to the 600 Hz limit: with Praat's limit, the values are
+between `r hnr_cc_language_range_nyquist`. The limit matters mostly in
+unvoiced frames, and the percentage of unvoiced frames is not the same
+across languages, speakers, and recordings. We do not think that this
+difference between Praat and Praatfan shows that either implementation
+is "more correct."
+
+In `r files_left_out` of the 350 files, the two programs differ by one
+formant frame, because of a rounding tie in the frame count. The
+formant rows of @tbl-main-agreement leave these files out.
+
+The values in @tbl-main-agreement were obtained with Praatfan's Rust
+engine, but the pure-Python version gives the same figures.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-gpl
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: "The same comparison for Praatfan GPL. *Largest*: no difference is larger than this. Other columns as in @tbl-main-agreement."
+gpl_main_agreement[, .(
+    Measure = measure, Frames = n, `One only` = paste0(pct(one_only), "%"),
+    Median = with_unit(median, unit), `95%` = with_unit(p95, unit), Largest = with_unit(largest, unit)
+)] |>
+    knitr::kable(align = "lrrrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-limit
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: "HNR (cc) in Praatfan and Praat, when Praatfan searches up to a different pitch. *Median* and *95%* as in @tbl-main-agreement. The last two columns give the share of frames where the programs are more than 1 dB apart, among the frames where both give a value."
+## The text says that a higher limit always brings Praatfan closer
+stopifnot(
+    hnr_cc_limit[voicing == "all", all(diff(p95_db) < 0)],
+    hnr_cc_limit[voicing != "all", all(diff(over_1_db) < 0), by = voicing]$V1
+)
+hnr_cc_limit |>
+    dcast(limit_hz ~ voicing, value.var = c("median_db", "p95_db", "over_1_db")) |>
+    _[order(limit_hz == 0, limit_hz)] |>
+    _[, .(
+        `Highest pitch searched` = fcase(
+            limit_hz == 0, "half the sample rate (as Praat)",
+            limit_hz == 600, "600 Hz (Praatfan)",
+            rep(TRUE, .N), paste(limit_hz, "Hz")
+        ),
+        Median = paste(short_number(median_db_all), "dB"), `95%` = paste(short_number(p95_db_all), "dB"),
+        `>1 dB, voiced` = paste0(decimals(100 * over_1_db_voiced, 1), "%"),
+        `>1 dB, unvoiced` = paste0(decimals(100 * over_1_db_unvoiced, 1), "%")
+    )] |>
+    knitr::kable(align = "lrrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+## Formants measured by hand {#sec-h95}
+
+<!-- Formants against hand measurements: Hillenbrand et al. (1995). Readers
+     download the corpus themselves (github.com/santiagobarreda/hillenbrand_et_al_1995,
+     h95-alldata.zip, commit 7fee5b5) into ../external-data/h95 (men.zip,
+     women.zip and kids.zip unpacked into men/, women/, kids/, and the .dat
+     files). Without it the tables come from ../results/h95_*.csv, written by
+     the last render that had it. Needs core-params, core-engines, core-metrics. -->
+
+```{r}
+#| label: h95-compare
+#| include: false
+h95_dir <- "../external-data/h95"
+h95_results_file <- c(error = "../results/h95_error.csv", pair = "../results/h95_pair.csv")
+h95_ceiling <- c(m = 5000, w = 5500, b = 6000, g = 6000) ## men, women, boys, girls
+h95_arms <- c("R", "G", "Crs")
+## Without the recordings, the tables come from the saved results below
+h95_available <- file.exists(file.path(h95_dir, "vowdata.dat"))
+
+## The .dat files have a free-text header; data lines start with a token name such as m01ae
+read_h95_table <- function(file, cols) {
+    x <- trimws(readLines(file.path(h95_dir, file), warn = FALSE))
+    x <- strsplit(grep("^[mwbg][0-9]{2}[a-z]{2}", x, value = TRUE), "\\s+")
+    rows <- as.data.table(do.call(rbind, lapply(x, `[`, seq_along(cols))))
+    setnames(rows, cols)
+    rows[, (cols[-1]) := lapply(.SD, as.numeric), .SDcols = cols[-1]][]
+}
+## The tokens: every recording with hand values for F1-F3 at the middle of the vowel
+read_h95_vowels <- function() {
+    hand_columns <- c("token", "dur", "f0", paste0("ss", 1:4), paste0("early", 1:3), paste0("F", 1:3))
+    hand_values <- read_h95_table("vowdata.dat", hand_columns)
+    vowels <- merge(hand_values[F1 > 0 & F2 > 0 & F3 > 0, .(token, F1, F2, F3)],
+        read_h95_table("timedata.dat", c("token", "start", "end")),
+        by = "token"
+    )
+    vowels[, `:=`(g = substr(token, 1, 1), speaker = substr(token, 1, 3), t50 = (start + end) / 2000)]
+    vowels[, `:=`(
+        ## The first letter of a token is the speaker group
+        ceiling = h95_ceiling[g], group = fifelse(g %in% c("m", "w"), "adults", "children"),
+        wav = normalizePath(file.path(h95_dir, c(m = "men", w = "women", b = "kids", g = "kids")[g], paste0(token, ".wav")))
+    )]
+    stopifnot(nrow(vowels) == 1609, uniqueN(vowels$speaker) == 139, all(file.exists(vowels$wav)))
+    vowels
+}
+## F1-F3 at a given time: linear between the two frames around it, as Praat's query does
+formants_at <- function(frames, time) {
+    i <- findInterval(time, frames$t)
+    ## No frame on one side: no value, rather than an extrapolated one
+    if (i < 1 || i >= nrow(frames)) {
+        return(c(NA_real_, NA_real_, NA_real_))
+    }
+    weight <- (time - frames$t[i]) / (frames$t[i + 1] - frames$t[i])
+    vapply(c("F1", "F2", "F3"), function(p) frames[[p]][i] * (1 - weight) + frames[[p]][i + 1] * weight, 0)
+}
+h95_measure <- function(arm, vowels) {
+    if (arm == "R") {
+        jobs <- as.data.frame(vowels[, .(corpus = "h95", utt = token, sr = 16000, wav, ceiling)])
+        settings <- c(analysis_settings$formant, list(ceiling_children = h95_ceiling[["b"]]))
+        template <- python_arms$run("R", "formant", jobs, settings, cache_root, venv_python, n_jobs, NULL)[[1]]
+        frames_of <- function(i) {
+            file <- file.path(cell_dir(template, "h95_16000"), paste0(vowels$token[i], ".parquet"))
+            as.data.table(read_parquet(file))
+        }
+    } else {
+        frames_of <- function(i) engine_frames("formant", vowels$wav[i], arm_engine[[arm]], vowels$ceiling[i])
+    }
+    x <- mclapply(seq_len(nrow(vowels)), function(i) formants_at(frames_of(i), vowels$t50[i]), mc.cores = n_jobs)
+    stopifnot(lengths(x) == 3, vapply(x, is.numeric, NA))
+    x <- as.data.table(do.call(rbind, x))
+    cbind(arm = arm, vowels[, .(token, speaker, group)], setnames(x, c("F1", "F2", "F3")))
+}
+## Error of the arm minus error of Praat on the same vowels. Whole speakers are resampled,
+## because the vowels of one speaker are not independent.
+bootstrap_speakers <- function(error_difference, speaker, n_resamples = 4000L) {
+    speaker_sum <- vapply(split(error_difference, speaker), sum, 0)
+    speaker_n <- vapply(split(error_difference, speaker), length, 0L)
+    resampled_means <- replicate(n_resamples, {
+        i <- sample.int(length(speaker_sum), replace = TRUE)
+        sum(speaker_sum[i]) / sum(speaker_n[i])
+    })
+    list(
+        diff = mean(error_difference),
+        lo = quantile(resampled_means, .025, names = FALSE),
+        hi = quantile(resampled_means, .975, names = FALSE)
+    )
+}
+if (h95_available) {
+    stopifnot(h95_arms %in% names(arms_enabled)[arms_enabled])
+    h95_vowels <- read_h95_vowels()
+    h95_long <- melt(rbindlist(lapply(h95_arms, h95_measure, vowels = h95_vowels)),
+        id.vars = c("arm", "token", "speaker", "group"),
+        variable.name = "param", value.name = "hz", variable.factor = FALSE
+    )
+    h95_hand <- melt(h95_vowels[, .(token, F1, F2, F3)],
+        id.vars = "token", variable.name = "param", variable.factor = FALSE
+    )
+    h95_long[h95_hand, hand := i.value, on = .(token, param)]
+    stopifnot(!anyNA(h95_long$hz), !anyNA(h95_long$hand))
+    h95_long[, err := abs(hz - hand)]
+    fwrite(
+        h95_long[
+            , .(vowels = .N, mean = mean(err), median = median(err), gross = mean(err > 0.2 * hand)),
+            keyby = .(group, param, arm)
+        ],
+        h95_results_file[["error"]]
+    )
+    h95_wide <- dcast(h95_long, token + speaker + group + param ~ arm, value.var = c("hz", "err"))
+    ## The saved intervals must not change from one render to the next
+    set.seed(1995)
+    fwrite(
+        h95_wide[
+            , c(
+                bootstrap_speakers(err_Crs - err_R, speaker),
+                list(median_abs = median(abs(hz_Crs - hz_R)), within = mean(abs(hz_Crs - hz_R) <= 1))
+            ),
+            keyby = .(group, param)
+        ],
+        h95_results_file[["pair"]]
+    )
+}
+h95_error <- fread(h95_results_file[["error"]])
+h95_pair <- fread(h95_results_file[["pair"]])
+h95_table <- dcast(h95_error, group + param + vowels ~ arm, value.var = c("mean", "median", "gross"))[
+    h95_pair,
+    on = .(group, param)
+]
+one_decimal <- function(x) decimals(x, 1)
+## For the text
+h95_recordings <- format(h95_error[arm == "R" & param == "F1", sum(vowels)])
+## The text says that both programs are less accurate for children, in every formant
+stopifnot(dcast(h95_error, param + arm ~ group, value.var = "mean")[, all(children > adults)])
+h95_largest_gap <- decimals(h95_pair[, max(abs(diff))], 2)
+h95_error_range <- h95_error[arm == "R", glue(
+    "from {lowest} to {highest}",
+    lowest = decimals(min(mean), 0), highest = decimals(max(mean), 0)
+)]
+```
+
+Praat's own formant values are estimates, so a program can agree with
+Praat and still be wrong (or the other way around). We therefore also
+compare both programs with formants measured by hand, in the recordings
+of @Hillenbrand.etal.1995. These are American English vowels in /hVd/
+words, spoken by men, women, and children. The hand values are peaks
+that a program found in the spectrum of the vowel, checked and corrected by hand.
+
+We use the `r h95_recordings` recordings, from 139 speakers, that have
+hand values for F1, F2, and F3 at the middle of the vowel, and take each
+program's values at that moment. Both programs run Burg's method with
+the same settings: five formants, a 25 ms window, and pre-emphasis from
+50 Hz. The ceiling is 5000 Hz for men, 5500 Hz for women, and 6000 Hz
+for children. We first used 8000 Hz for children, but both programs then
+did poorly on F2 and F3, so we lowered it for both.
+
+The recordings and measurements are not included with the paper. They can be
+downloaded from Santiago Barreda's repository,
+<https://github.com/santiagobarreda/hillenbrand_et_al_1995>, which hosts them
+with Hillenbrand's permission.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-h95
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: "Distance from hand-measured formants [@Hillenbrand.etal.1995] at the middle of the vowel. *Praat* and *Praatfan*: mean absolute error, in Hz. *>20%*: share of vowels, in %, where Praat / Praatfan is more than 20% off. *Diff.*: Praatfan's mean error minus Praat's, in Hz, with a 95% interval from resampling speakers; negative means Praatfan is closer."
+## A small negative number would print as -0.00
+without_minus_zero <- function(x) sub("^-(0[.]00)$", "\\1", decimals(x, 2))
+h95_table[, .(
+    Speakers = group, Formant = param, Vowels = vowels,
+    Praat = one_decimal(mean_R), Praatfan = one_decimal(mean_Crs),
+    `>20%` = paste(one_decimal(100 * gross_R), "/", one_decimal(100 * gross_Crs)),
+    `Diff. [95% interval]` = glue(
+        "{difference} [{lo}, {hi}]",
+        difference = without_minus_zero(diff),
+        lo = without_minus_zero(lo), hi = without_minus_zero(hi)
+    )
+)] |>
+    knitr::kable(align = "llrrrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+Praatfan is as close to the hand measurements as Praat is. The mean
+errors of the two programs differ by at most `r h95_largest_gap` Hz. The
+errors themselves are much larger, `r h95_error_range` Hz. The small
+differences between the two programs (@sec-agree) therefore do not favor
+either of them. Both are less accurate for children than for adults.
+
+## Other settings and sample rates
+
+<!-- One departure from the defaults at a time (setting_variants). -->
+
+```{r}
+#| label: pg-compare
+#| include: false
+## The variant is compared with Praat under the same changed setting
+variants <- names(analysis_settings)[is_variant(names(analysis_settings))]
+setting_agreement <- rbindlist(lapply(variants, function(analysis_name) {
+    agreement_rows(analysis_name)[, setting := setting_label[[sub(".*@", "", analysis_name)]]]
+}))
+default_agreement <- agreement_rows(agreement_analyses, only = word_subset$utt)[, setting := "default"]
+setting_agreement <- rbind(default_agreement, setting_agreement)[
+    order(match(analysis, agreement_analyses), setting != "default")
+]
+```
+
+<!-- Sample rates: the words at 16 and 8 kHz; each engine's own Resample,
+     against Praat's and against analytic truth. -->
+
+```{r}
+#| label: rt-compare
+#| include: false
+## The same 70 words at every rate, so that only the rate differs between the rows
+rate_agreement <- rbindlist(lapply(c("words", "words16k", "words8k"), function(corpus_name) {
+    rate_label <- c(words = "original", words16k = "16 kHz", words8k = "8 kHz")
+    agreement_rows(track_analyses, corpus_name = corpus_name, only = word_subset$utt)[
+        , rate := rate_label[[corpus_name]]
+    ]
+}))
+
+##
+## resampling against analytic truth
+##
+truth_rates <- data.table(
+    fs = c(44100, 44100, 44100, 48000, 48000, 8000, 16000, 16000, 16000, 16000, 16000, 22050),
+    to = c(22050, 16000, 8000, 44100, 16000, 16000, 22050, 24000, 32000, 44100, 48000, 44100)
+)
+truth_results <- as.data.table(read_parquet(python_arms$resample_truth(
+    truth_rates$fs, truth_rates$to, file.path(cache_root, "resample-truth"),
+    python = venv_python, njobs = n_jobs
+)))
+stopifnot(max(abs(truth_results$x1_err), na.rm = TRUE) < 1e-12) ## Praat's x1 is the centered one
+## Each program at the times of its own samples
+own_times <- truth_results[axis == ifelse(arm == "R", "centred", "start")]
+own_times[, `:=`(doubling = to == 2 * fs, exact_length = n_in * to / fs)]
+own_accuracy <- own_times[set != "stop", .(snr = median(snr), delay = median(delay)), by = .(fs, to, arm, doubling)] |>
+    dcast(fs + to + doubling ~ arm, value.var = c("snr", "delay"))
+## The section on deliberate differences states these as facts; stop if a rerun changes them
+stopifnot(
+    ## length: Praat rounds, Praatfan takes the integer part
+    ## (exactly half a sample can go either way)
+    own_times[arm == "R", all(abs(n - exact_length) <= 0.5)],
+    own_times[arm != "R", all(n == floor(exact_length))],
+    ## time: the first samples are at most a quarter of an output sample apart
+    own_times[arm == "R", max(abs((exact_length - n) / 2))] <= 0.25,
+    ## accuracy: the same for both, except that Praat is half a sample early when doubling
+    own_accuracy[doubling == FALSE, all(abs(snr_R - snr_Cpy) < 2 & abs(delay_R) < 0.001)],
+    own_accuracy[, all(abs(delay_Cpy) < 0.001 & snr_Cpy > 60)],
+    own_accuracy[doubling == TRUE, all(abs(delay_R + 0.5) < 0.001)]
+)
+```
+
+```{r}
+#| label: main-settings
+#| include: false
+## 95% of the differences in SDs, so that every cell is on one scale
+track_measures <- Filter(\(measure) measure$analysis %in% track_analyses, short_measures)
+main_settings <- rbindlist(lapply(track_measures, \(measure) {
+    p95_of <- function(...) frame_differences(measure, only = word_subset$utt, ...)[, p95(in_sd)]
+    by_setting <- vapply(names(setting_variants[[measure$analysis]]), \(setting) p95_of(setting = setting), 0)
+    data.table(
+        measure = measure$measure, default = p95_of(),
+        worst_setting = max(by_setting), worst_setting_label = setting_label[[names(which.max(by_setting))]],
+        at_16 = p95_of(corpus_name = "words16k"), at_8 = p95_of(corpus_name = "words8k")
+    )
+}))
+main_settings[, worst := pmax(default, worst_setting, at_16, at_8)]
+## The text says that the frequencies and intensity stay close in every condition
+stopifnot(main_settings[!startsWith(measure, "HNR"), all(worst < 0.1)])
+stopifnot(
+    setting_agreement[arm == "G", all(within == 1 & disagree == 0)],
+    rate_agreement[arm == "G", all(within == 1 & disagree == 0)]
+)
+## How far Praat's own values move from its values at the defaults and the original rate,
+## in SDs. The frames are paired by time, since some settings shift them by up to half a step.
+praat_from_default <- function(measure, setting = NULL, corpus_name = "words") {
+    praat_values <- function(analysis_name, corpus_name) {
+        frames <- load_words(analysis_name, "R", corpus_name)[utt %in% word_subset$utt]
+        data.table(utt = frames$utt, t = frames$t, frame_time = frames$t, value = on_scale(frames[[measure$columns]], measure))
+    }
+    default_values <- praat_values(measure$analysis, "words")
+    changed_values <- praat_values(paste(c(measure$analysis, setting), collapse = "@"), corpus_name)
+    paired <- changed_values[default_values, on = .(utt, t), roll = "nearest"]
+    paired[abs(frame_time - t) < 0.0051, p95(abs(value - i.value) / speaker_sd[[measure$measure]])]
+}
+hnr_cc_measure <- short_measures[["HNR (cc)"]]
+praat_hnr_cc_at_150 <- praat_from_default(hnr_cc_measure, setting = "mp150")
+programs_hnr_cc_at_150 <- frame_differences(hnr_cc_measure, only = word_subset$utt, setting = "mp150")[, p95(in_sd)]
+## The text says that Praat moves more than the programs differ with this setting, and less at the lower rates
+stopifnot(
+    praat_hnr_cc_at_150 > programs_hnr_cc_at_150,
+    main_settings[measure == "HNR (cc)", at_16] > praat_from_default(hnr_cc_measure, corpus_name = "words16k"),
+    main_settings[measure == "HNR (cc)", at_8] > praat_from_default(hnr_cc_measure, corpus_name = "words8k")
+)
+```
+
+It is possible that the programs agree only when the default settings
+are used. We therefore repeated the comparison with other settings,
+changing one at a time, and at two lower sample rates. For this
+comparison we used 70 of the words, 10 per language. For the lower rates
+we resampled the words to 16 and 8 kHz with the Python library scipy, so
+that both programs read the same samples. Praatfan GPL again agrees with
+Praat throughout.
+
+Praatfan's pitch, intensity, and formants stay close to Praat's in every
+case: 95% of the differences are within 0.1 SD (@tbl-main-settings).
+This is not the case for harmonicity:
+
+- HNR (ac) is further from Praat's at both of the lower sample rates,
+  especially at 8 kHz, and also with some of the other settings. The
+  setting with the largest differences is
+  *`r main_settings[measure == "HNR (ac)", worst_setting_label]`*.
+
+- HNR (cc) has frames that are far from Praat's in every case. The
+  setting with the largest differences is
+  *`r main_settings[measure == "HNR (cc)", worst_setting_label]`*.
+
+Praat's own harmonicity also depends on these choices. With a minimum
+pitch of 150 Hz, for example, 95% of its HNR (cc) values are within
+`r decimals(praat_hnr_cc_at_150, 1)` SD of its values with the default
+settings, while 95% of the differences between the two programs are
+within `r decimals(programs_hnr_cc_at_150, 1)` SD. At the lower sample
+rates, however, HNR (cc) differs more between the programs than between
+Praat's own values.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-settings
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: "Distance between Praatfan and Praat with other settings and sample rates, in SDs: 95% of the differences are smaller than the number shown. 0.10 means a tenth of the normal variation within a speaker. *Worst setting*: the largest distance among the non-default settings."
+two_decimals <- function(x) ifelse(x < 0.005, "<0.01", decimals(x, 2))
+main_settings[, .(
+    Measure = measure, Default = two_decimals(default), `Worst setting` = two_decimals(worst_setting),
+    `16 kHz` = two_decimals(at_16), `8 kHz` = two_decimals(at_8)
+)] |>
+    knitr::kable(align = "lrrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+## Context and transients
+
+<!-- How much a result depends on audio outside the stretch measured. Each
+     engine against itself: (a) a transient at the start of the file; (b) a word
+     on its own vs inside the list of its speaker's words. -->
+
+```{r}
+#| label: cx-compare
+#| include: false
+context_arms <- c("R", compared_arms)
+## The same frames with and without the transient. From 0.15 s on, no window reaches it,
+## so any change comes from the file-wide reference level.
+transient_frames <- function(analysis_name, arm, corpus_name) {
+    merged <- merge(load_words(analysis_name, arm, corpus_name),
+        load_words(analysis_name, arm)[utt %in% word_subset$utt],
+        by = c("utt", "frame"), suffixes = c("_x", "_y")
+    )
+    stopifnot(all(abs(merged$t_x - merged$t_y) < 1e-12))
+    merged <- merged[t_x >= 0.15]
+    value_column <- cx_val(analysis_name)
+    data.table(unit = merged$utt, x = merged[[paste0(value_column, "_x")]], y = merged[[paste0(value_column, "_y")]])
+}
+## Only frames at least edge_seconds inside the word: nearer its ends, the window
+## reaches into the neighboring word in the list but past the end of the file
+## on its own, which is not the dependence meant here.
+edge_seconds <- 0.06
+joined_frames <- function(analysis_name, arm) {
+    alone <- load_words(analysis_name, arm, "wchunk2")
+    joined <- load_words(analysis_name, arm, "wlist2")
+    alone <- data.table(utt = alone$utt, t = alone$t, x = alone[[cx_val(analysis_name)]])[joined_words,
+        on = "utt", nomatch = NULL,
+        .(utt, x, t, tw = t + o / 48000, lst = list_id, len = L / 48000)
+    ][t >= edge_seconds & t <= len - edge_seconds]
+    joined <- data.table(lst = joined$utt, tw = joined$t, tt = joined$t, y = joined[[cx_val(analysis_name)]])
+    merged <- joined[alone, on = .(lst, tw), roll = "nearest"]
+    ## A nearest frame always exists; it counts only if it is at exactly the same time
+    merged[, aligned := all(abs(tt - tw) < 1e-9), by = utt]
+    out <- merged[aligned == TRUE, .(unit = utt, x, y)]
+    attr(out, "off_grid") <- uniqueN(merged[aligned == FALSE]$utt)
+    out
+}
+transient_label <- c(wclick10 = "1-sample click, 10 x peak", wburst10 = "10 ms burst, 10 x peak")
+transient_effect <- rbindlist(lapply(names(transient_label), function(corpus_name) {
+    rbindlist(lapply(names(CX_AN), function(analysis_name) {
+        rbindlist(lapply(context_arms, function(arm) {
+            cbind(
+                data.table(perturbation = corpus_name, analysis = analysis_name, arm = arm),
+                cx_summ(analysis_name, transient_frames(analysis_name, arm, corpus_name))
+            )
+        }))
+    }))
+}))
+joining_effect <- rbindlist(lapply(names(CX_AN), function(analysis_name) {
+    rbindlist(lapply(context_arms, function(arm) {
+        frames <- joined_frames(analysis_name, arm)
+        cbind(
+            data.table(analysis = analysis_name, arm = arm, off_grid = attr(frames, "off_grid")),
+            cx_summ(analysis_name, frames)
+        )
+    }))
+}))
+```
+
+<!-- The referenced variants, and the short context table. -->
+
+```{r}
+#| label: pr-setup
+#| include: false
+practical_python <- import_from_path("pfp_practical", path = "py")
+practical_python$set_python(venv_python)
+practical_cache <- file.path(cache_root, "practical")
+practical_analyses <- c("pitch_ac", "pitch_cc", "intensity", "hnr_ac", "hnr_cc", "formant")
+## These studies use the default settings only
+practical_settings <- analysis_settings[practical_analyses]
+```
+
+```{r}
+#| label: pr-ref
+#| include: false
+##
+## referenced variants
+##
+referenced_analyses <- c("pitch_ac", "pitch_cc", "hnr_ac", "hnr_cc")
+referenced_recordings <- recordings[
+    corpus %in% c("words", "wclick10", "wburst10", "wchunk2", "wlist2"),
+    .(corpus, utt, wav)
+]
+referenced_recordings[, unit := paste0(corpus, "/", utt)]
+referenced_frames <- as.data.table(read_parquet(practical_python$referenced_study(
+    referenced_recordings$unit, referenced_recordings$wav, analysis_settings[referenced_analyses],
+    practical_cache, n_jobs
+)))
+referenced_frames[, c("corpus", "utt") := tstrsplit(unit, "/", fixed = TRUE)]
+## Pitch and HNR values in one column; 0 Hz means unvoiced
+referenced_frames[, v := fifelse(startsWith(analysis, "pitch"), f0, value)]
+referenced_frames[startsWith(analysis, "pitch") & !is.na(v) & v <= 0, v := NA_real_]
+## (a) clean words: referenced vs plain, same frames
+clean_frames <- referenced_frames[corpus == "words"]
+clean_pairs <- merge(clean_frames[referenced == TRUE, .(analysis, utt, frame, x = v)],
+    clean_frames[referenced == FALSE, .(analysis, utt, frame, y = v)],
+    by = c("analysis", "utt", "frame")
+)
+referenced_clean_effect <- clean_pairs[
+    , cbind(
+        data.table(variant = "referenced vs plain, clean"),
+        cx_summ(analysis[1], data.table(unit = utt, x = x, y = y))
+    ),
+    by = analysis
+]
+## (b) transients: each variant vs itself on the clean file, frames after 0.15 s
+referenced_transient_effect <- rbindlist(lapply(c("wclick10", "wburst10"), function(corpus_name) {
+    rbindlist(lapply(c(FALSE, TRUE), function(is_referenced) {
+        x <- referenced_frames[corpus == corpus_name & referenced == is_referenced]
+        y <- referenced_frames[corpus == "words" & referenced == is_referenced]
+        merged <- merge(x[, .(analysis, utt, frame, t, x = v)],
+            y[, .(analysis, utt, frame, y = v)],
+            by = c("analysis", "utt", "frame")
+        )[t >= 0.15]
+        merged[, cbind(
+            data.table(perturbation = corpus_name, variant = if (is_referenced) "referenced" else "plain"),
+            cx_summ(analysis[1], data.table(unit = utt, x = x, y = y))
+        ), by = analysis]
+    }))
+}))
+## (c) word alone vs in its speaker's list, each variant vs itself
+referenced_joining_effect <- rbindlist(lapply(c(FALSE, TRUE), function(is_referenced) {
+    alone <- referenced_frames[corpus == "wchunk2" & referenced == is_referenced, .(analysis, cid = utt, t, x = v)]
+    alone <- merge(alone, joined_words[, .(cid = utt, file = list_id, o, len = L / 48000)], by = "cid")
+    alone <- alone[t >= edge_seconds & t <= len - edge_seconds][, tw := t + o / 48000]
+    joined <- referenced_frames[
+        corpus == "wlist2" & referenced == is_referenced,
+        .(analysis, file = utt, tw = t, tt = t, y = v)
+    ]
+    merged <- joined[alone, on = .(analysis, file, tw), roll = "nearest"]
+    merged[, aligned := all(abs(tt - tw) < 1e-9), by = .(analysis, cid)]
+    merged[aligned == TRUE, cbind(
+        data.table(variant = if (is_referenced) "referenced" else "plain"),
+        cx_summ(analysis[1], data.table(unit = cid, x = x, y = y))
+    ), by = analysis]
+}))
+```
+
+```{r}
+#| label: main-context
+#| include: false
+## Share of frames that gain or lose a value, in each of the three situations
+changed_frames <- rbind(
+    transient_effect[arm %in% c("R", "Crs"), .(study = perturbation, variant = arm, analysis, def_flip)],
+    joining_effect[arm %in% c("R", "Crs"), .(study = "list", variant = arm, analysis, def_flip)],
+    referenced_transient_effect[variant == "referenced", .(study = perturbation, variant, analysis, def_flip)],
+    referenced_joining_effect[variant == "referenced", .(study = "list", variant, analysis, def_flip)]
+)
+main_context <-
+    changed_frames[analysis %in% referenced_analyses] |>
+    dcast(study + analysis ~ variant, value.var = "def_flip")
+study_label <- c(wclick10 = "one-sample click", wburst10 = "10 ms burst", list = "word alone or among others")
+main_context <- main_context[order(match(study, names(study_label)), match(analysis, referenced_analyses))]
+main_context_caption <- glue(
+    "Share of frames, in %, that gain or lose a value when only audio outside their window ",
+    "changes. Each program is compared with itself. A pitch frame has a value if it is voiced, ",
+    "an HNR frame if it is above −200 dB, which stands for no value. Click and burst: 70 words, frames after ",
+    "0.15 s. Word alone or among others: {n_words} words, frames at least {edge_ms} ms inside ",
+    "the word. *Referenced*: Praatfan's variants that take the reference level from the speech.",
+    n_words = nrow(joined_words),
+    edge_ms = 1000 * edge_seconds
+)
+## For the text: frames of clean speech with a value only in the referenced variant, as a
+## share of all frames; ac and cc together
+referenced_only <- function(measure) {
+    share <- referenced_clean_effect[startsWith(analysis, measure), sum(gained * frames) / sum(frames)]
+    glue("{decimals(100 * share, 0)}%")
+}
+## The text on the detailed tables: a quarter, more than half, under 1%
+burst_effect <- referenced_transient_effect[perturbation == "wburst10"]
+stopifnot(
+    burst_effect[variant == "plain" & startsWith(analysis, "pitch"), all(abs(def_flip - 0.25) < 0.02)],
+    burst_effect[variant == "plain" & startsWith(analysis, "hnr"), all(def_flip > 0.5)],
+    burst_effect[variant == "referenced", all(def_flip < 0.01)]
+)
+```
+
+Audio in a different region of a recording can affect the pitch or
+harmonicity of a frame. Both analyses decide whether a frame is silent
+by comparing it with the loudest part of the whole file. Intensity
+makes no such comparison.
+
+@tbl-main-context shows how often a frame gains or loses its value
+because of this, in three cases:
+
+- The file starts with a click, ten times as high as the file's own
+  peak.
+
+- The file starts with a short burst, just as high.
+
+- A word is measured alone, or within a recording of its speaker's
+  words joined end to end.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-main-context
+#| echo: false
+#| tbl-colwidths: false
+#| tbl-cap: !expr main_context_caption
+main_context[, .(
+    Change = study_label[study], Analysis = CX_AN[analysis], Praat = pct(R), Praatfan = pct(Crs),
+    `Praatfan, referenced` = pct(referenced)
+)] |>
+    knitr::kable(align = "llrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+A single loud sample has a large effect in Praat, because Praat compares
+each frame with the largest absolute sample value in the file. It has
+very little effect in Praatfan, which by default uses the 99.99th
+percentile of these values, because one sample hardly changes that
+percentile. However, a 10 ms burst has a large effect in both programs
+in recordings as short as these. In a recording longer than about 100
+seconds, such a burst is less than 0.01% of the samples, and it no
+longer sets Praatfan's reference.
+
+For recordings with such bursts, the Python package has a second version
+of the pitch and harmonicity functions. Their names end in
+`_referenced`, as in `to_pitch_ac_referenced`, because they use a
+different reference: they compare each frame with a typical loud moment
+of the speech, not with the loudest part of the file. To find it, they
+look at the recording in 50 ms windows, leave out those more than 30 dB
+quieter than the loud ones (the 95th percentile of the windows' levels),
+and use the 75th percentile of the peaks of the rest. A short burst
+fills only a few windows, so it hardly changes this value.
+
+These functions also change the results for recordings without bursts,
+because their reference is lower, and therefore fewer quiet frames are
+considered silent. In the 350 words, about `r referenced_only("pitch")`
+of the pitch frames are unvoiced by default but voiced with these
+functions. For HNR, about `r referenced_only("hnr")` of the frames have
+no value by default, but have one with these functions. We do not think
+there is a single correct response to this issue, but we prefer our
+default, the 99.99th percentile, and accept that it differs from Praat's
+behavior.
+
+## Practical properties
+
+<!-- Point queries, edge inputs, determinism. Python side in py/pfp_practical.py. -->
+
+```{r}
+#| label: pr-edge
+#| include: false
+##
+## edge inputs
+##
+edge_signals <- as.data.table(practical_python$write_edge_signals(file.path(scratch_dir, "audio", "edge")))
+edge_python <- as.data.table(read_parquet(practical_python$edge_study(
+    practical_settings, practical_cache, file.path(scratch_dir, "audio", "edge"), 5500, n_jobs
+)))
+## pipe engines (G, Crs) and the WASM build of the open engine, through the R package
+edge_engine_file <- file.path(practical_cache, paste0("edge-pipe-", cache_key(
+    sig = edge_signals$signal, n = edge_signals$n,
+    ids = lapply(c("gpl", "open"), function(engine) engine_id(engine)$sha256), wasm = as.character(packageVersion("praatfan")),
+    p = practical_settings, schema = 1
+), ".parquet"))
+if (!file.exists(edge_engine_file)) {
+    edge_engines <- rbindlist(lapply(c(G = "gpl", Crs = "open", Cw = "wasm"), function(engine) {
+        rbindlist(lapply(practical_analyses, function(analysis_name) {
+            rbindlist(lapply(seq_len(nrow(edge_signals)), function(i) {
+                result <- tryCatch(engine_frames(analysis_name, edge_signals$wav[i], engine, ceiling = 5500), error = function(err) err)
+                arm <- c(gpl = "G", open = "Crs", wasm = "Cw")[[engine]]
+                if (inherits(result, "error")) {
+                    return(data.table(
+                        arm = arm, analysis = analysis_name, signal = edge_signals$signal[i], frame = -1L,
+                        error = substr(conditionMessage(result), 1, 120)
+                    ))
+                }
+                if (!nrow(result)) {
+                    return(data.table(arm = arm, analysis = analysis_name, signal = edge_signals$signal[i], frame = -1L, error = ""))
+                }
+                cbind(as.data.table(result),
+                    arm = arm, analysis = analysis_name, signal = edge_signals$signal[i],
+                    frame = seq_len(nrow(result)) - 1L, error = ""
+                )
+            }), fill = TRUE)
+        }), fill = TRUE)
+    }), fill = TRUE)
+    dir.create(practical_cache, showWarnings = FALSE, recursive = TRUE)
+    write_parquet(edge_engines, edge_engine_file)
+}
+edge_engines <- as.data.table(read_parquet(edge_engine_file))
+edge_frames <- rbind(edge_python, edge_engines, fill = TRUE)
+## The column that decides whether a frame has a value
+edge_value_column <- function(analysis_name) {
+    switch(analysis_name,
+        pitch_ac = ,
+        pitch_cc = "f0",
+        formant = "F1",
+        "value"
+    )
+}
+edge_defined <- function(analysis_name, values) {
+    if (startsWith(analysis_name, "hnr")) is.finite(values) & values > -199.999 else is.finite(values)
+}
+edge_outcomes <- edge_frames[,
+    {
+        values <- get(edge_value_column(analysis[1]))
+        ok <- frame >= 0
+        .(
+            error = error[1], frames = sum(ok), defined = sum(edge_defined(analysis[1], values[ok])),
+            floor = if (startsWith(analysis[1], "hnr")) sum(ok & is.finite(values) & values <= -199.999) else NA_integer_
+        )
+    },
+    by = .(signal, analysis, arm)
+]
+edge_outcomes[, outcome := fifelse(
+    nzchar(error), "error",
+    fifelse(frames == 0, "no frames", paste0(defined, "/", frames))
+)]
+edge_arms <- c("R", "G", "Crs", "Cw", "Crs-py", "Cpy")
+edge_table <- dcast(edge_outcomes, signal + analysis ~ arm, value.var = "outcome")
+setcolorder(edge_table, c("signal", "analysis", intersect(edge_arms, names(edge_table))))
+## Rows where every engine does the same are not shown
+edge_table[,
+    differs := apply(.SD, 1, function(outcomes) length(unique(outcomes)) > 1),
+    .SDcols = intersect(edge_arms, names(edge_table))
+]
+edge_table[edge_signals, on = "signal", description := i.description]
+edge_table[, signal := factor(signal, edge_signals$signal)]
+setorder(edge_table, signal, analysis)
+## The section on unusual input states these as facts; stop if a rerun changes them
+with_nan <- edge_table[signal == "nan"]
+short_sound <- edge_table[signal == "t10ms"]
+stopifnot(
+    with_nan[startsWith(analysis, "pitch") | startsWith(analysis, "hnr"), all(grepl("^0/", R) & !grepl("^0/", Crs))],
+    with_nan[analysis == "formant", grepl("^0/", R) & grepl("^0/", Crs) & Cpy == "error"],
+    short_sound[analysis %in% c("pitch_ac", "intensity", "hnr_ac", "hnr_cc"), all(R == "error")],
+    short_sound[analysis %in% c("intensity", "hnr_ac", "hnr_cc"), all(Crs == "1/1")]
+)
+```
+
+```{r}
+#| label: pr-determinism
+#| include: false
+##
+## WASM and determinism
+##
+## Open engine on n_determinism_words words: the pipe binary with one
+## thread (the cached Crs arm), again with one thread, with
+## n_jobs threads, the WASM build, and the Rust core through its Python binding;
+## bit-for-bit comparison of every value column.
+n_determinism_words <- 40L
+## Six words of each language, then the first 40 of those
+determinism_words <- words[order(utt), .SD[seq_len(6)], by = lang][
+    seq_len(n_determinism_words),
+    .(corpus = "words", utt, sr, wav, ceiling)
+]
+determinism_file <- file.path(practical_cache, paste0("determinism-", cache_key(
+    u = determinism_words$utt, sha = engine_id("open")$sha256,
+    wasm = as.character(packageVersion("praatfan")), crs_py = python_arms$ident("Crs-py"), p = practical_settings, schema = 3
+), ".parquet"))
+## NaN or -Inf (Python) and NA (the R side, from JSON null) all mean "no value"
+missing_to_na <- function(v) {
+    v <- as.numeric(v)
+    v[!is.finite(v)] <- NA_real_
+    v
+}
+if (!file.exists(determinism_file)) {
+    determinism <- rbindlist(lapply(practical_analyses, function(analysis_name) {
+        rbindlist(lapply(seq_len(nrow(determinism_words)), function(i) {
+            word_row <- determinism_words[i]
+            formant_ceiling <- if (analysis_name == "formant") word_row$ceiling else NULL
+            reference <- load_cell(analysis_name, "Crs", word_row$corpus, word_row$sr)[utt == word_row$utt]
+            setorder(reference, frame)
+            value_columns <- c("f0", "strength", "value", paste0("F", 1:5), paste0("B", 1:5))
+            reference <- as.data.table(reference)[, c("t", intersect(value_columns, names(reference))), with = FALSE]
+            Sys.setenv(RAYON_NUM_THREADS = "1")
+            again <- engine_frames(analysis_name, word_row$wav, "open", formant_ceiling)
+            Sys.setenv(RAYON_NUM_THREADS = as.character(n_jobs))
+            threaded <- engine_frames(analysis_name, word_row$wav, "open", formant_ceiling)
+            Sys.setenv(RAYON_NUM_THREADS = "1")
+            wasm <- engine_frames(analysis_name, word_row$wav, "wasm", formant_ceiling)
+            audio <- python_arms$read(word_row$wav)
+            from_python <- as.data.table(python_arms$run_praatfan(
+                "praatfan_rust", analysis_name, audio[[1]], audio[[2]],
+                analysis_settings[[analysis_name]], list(ceiling = word_row$ceiling)
+            ))
+            if (startsWith(analysis_name, "pitch")) from_python[!is.na(f0) & f0 <= 0, f0 := NA_real_]
+            same <- function(x) {
+                x <- as.data.table(x)
+                cols <- intersect(names(reference), names(x))
+                nrow(x) == nrow(reference) && all(vapply(cols, function(column_name) {
+                    identical(missing_to_na(x[[column_name]]), missing_to_na(reference[[column_name]]))
+                }, NA))
+            }
+            maxdiff <- function(x) {
+                x <- as.data.table(x)
+                cols <- setdiff(intersect(names(reference), names(x)), "t")
+                if (nrow(x) != nrow(reference)) {
+                    return(NA_real_)
+                }
+                max(0, vapply(cols, function(column_name) {
+                    d <- abs(as.numeric(x[[column_name]]) - as.numeric(reference[[column_name]]))
+                    max(c(0, d[is.finite(d)]))
+                }, 0))
+            }
+            data.table(
+                analysis = analysis_name, utt = word_row$utt,
+                variant = c(
+                    "pipe, 1 thread, again", glue("pipe, {n_jobs} threads"),
+                    "WASM (R package)", "Rust core via Python"
+                ),
+                identical = c(same(again), same(threaded), same(wasm), same(from_python)),
+                max_diff = c(maxdiff(again), maxdiff(threaded), maxdiff(wasm), maxdiff(from_python))
+            )
+        }))
+    }))
+    dir.create(practical_cache, showWarnings = FALSE, recursive = TRUE)
+    write_parquet(determinism, determinism_file)
+}
+determinism <- as.data.table(read_parquet(determinism_file))
+```
+
+
+```{r}
+#| label: main-practical
+#| include: false
+## The sentences below state these as facts; stop if a rerun changes them
+stopifnot(determinism[, all(identical)])
+```
+
+### Unusual input
+
+A sound can be too short to analyze, or silent. It can also contain an invalid
+sample (NaN, "not a number"), for example after a division by zero. Here is one
+of each, in Praat and in Praatfan.
+
+```{python}
+#| results: hold
+import numpy as np
+import parselmouth
+
+rate = 16000
+# one second of a tone
+tone = 0.3 * np.sin(2 * np.pi * 150 * np.arange(rate) / rate)
+one_nan = tone.copy()
+one_nan[rate // 2] = np.nan
+
+# 10 ms of the tone: too short for a pitch floor of 75 Hz
+try:
+    parselmouth.Sound(tone[:160], rate).to_pitch_ac()
+except parselmouth.PraatError as error:
+    print("Praat:   ", str(error).splitlines()[0])
+short_tone = Sound(tone[:160], sampling_frequency=rate)
+print("Praatfan:", short_tone.to_pitch_ac().values())
+
+# silence: intensity of the first frame, in dB
+silence = np.zeros(rate)
+praat_db = parselmouth.Sound(silence, rate).to_intensity().values[0]
+print("Praat:   ", praat_db[0])
+praatfan_silence = Sound(silence, sampling_frequency=rate)
+praatfan_db = praatfan_silence.to_intensity().values()
+print("Praatfan:", praatfan_db[0])
+
+# one NaN in the middle: number of voiced frames
+praat_pitch = parselmouth.Sound(one_nan, rate).to_pitch_ac()
+praat_f0 = praat_pitch.selected_array["frequency"]
+praatfan_nan = Sound(one_nan, sampling_frequency=rate)
+praatfan_f0 = praatfan_nan.to_pitch_ac().values()
+print("Praat:   ", np.sum(praat_f0 > 0), "of", len(praat_f0))
+print("Praatfan:", np.sum(praatfan_f0 > 0), "of", len(praatfan_f0))
+```
+
+Praat refuses the short sound here, while Praatfan returns one frame
+without a value. In other analyses, such as intensity and harmonicity,
+Praatfan does give that frame a value, where Praat refuses the sound.
+Such a value is not reliable, so it is better to leave very short sounds
+out beforehand.
+
+For silence, Praat's intensity is −300 dB and Praatfan's is minus
+infinity. This is a difference between "no value" responses, not a
+difference between reported values.
+
+For pitch and harmonicity, a single NaN makes Praat lose the whole
+recording, while Praatfan loses only the frames that touch the
+NaN. For formants, Praat and Praatfan's Rust engine both give no
+values at all, and the pure-Python version reports an error.
+
+### Reproducibility {#sec-reproducibility}
+
+The R package can run the Rust engine in two forms: as a program (`"open"`) or as
+WebAssembly (`"wasm"`), the form used in web pages. Both give the same results,
+to the last bit:
+
+```{r}
+identical(pf_pitch(hebrew, engine = "open")$f0,
+          pf_pitch(hebrew, engine = "wasm")$f0)
+```
+
+We checked this on `r n_determinism_words` words, for pitch, intensity,
+harmonicity, and formants. The results were also the same with several
+threads, and when the engine was called from Python.
+
+```{r}
+#| label: main-machines
+#| include: false
+##
+## The same 350 words on other computers (scripts/machine_*, see the README). Run by
+## hand: the render has only one computer.
+##
+machine_runs <- rbind(
+    fread("../results/machines_intel.csv"),
+    fread("../results/machines_arm.csv")
+)
+## One value per program: the share of formant values that change, in percent
+formant_changes <- function(base_run, other_run) {
+    changes <- machine_runs[base == base_run & run == other_run & analysis == "formant"]
+    percent <- function(wanted) {
+        share <- changes[program == wanted, 100 * differ / values]
+        if (length(share) == 0) "–" else if (share == 0) "0" else decimals(share, 1)
+    }
+    data.table(Praat = percent("praat"), `Praatfan, Python` = percent("python"), `Praatfan, Rust` = percent("rust"))
+}
+machine_table <- cbind(
+    `What changes` = c(
+        "Older glibc (2.28, not 2.39), on ARM",
+        "glibc's code for older processors, on Intel",
+        "ARM instead of Intel"
+    ),
+    rbind(
+        formant_changes("arm", "arm_debian10"),
+        formant_changes("intel", "intel_nofma"),
+        formant_changes("intel", "arm")
+    )
+)
+praat_arm <- machine_runs[base == "intel" & run == "arm" & program == "praat" & analysis == "formant"]
+praat_unmerged <- machine_runs[base == "intel" & run == "arm_nofuse" & program == "praat"]
+praatfan_python <- machine_runs[program == "python" & analysis == "formant"]
+## The text states these as facts; stop if a rerun changes them
+stopifnot(
+    ## the Rust engine never changes, in any analysis
+    machine_runs[program == "rust", all(differ == 0 & shape_differs == 0)],
+    machine_runs[program == "rust", uniqueN(analysis)] == 6,
+    ## glibc alone: tiny changes
+    machine_runs[run %in% c("arm_debian10", "intel_nofma") & analysis == "formant", max(max_absolute)] < 1e-4,
+    praatfan_python[, max(max_absolute)] < 0.11,
+    ## Praat on ARM, compiled without the single step, is Praat on Intel
+    praat_unmerged[, max(max_absolute)] < 1e-7,
+    ## compiling Praat here instead of using the ready-made build changes nothing
+    machine_runs[run == "intel_source" & program == "praat", all(differ == 0)]
+)
+```
+
+The Rust engine's results are also the same on different computers. To
+test this, we analyzed the 350 words on an Intel laptop and on an ARM
+computer. On each of them we also repeated the analysis with different
+versions of glibc's math functions, keeping everything else the same.
+@tbl-machines shows how many formant values changed.
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+```{r}
+#| label: tbl-machines
+#| echo: false
+#| tbl-cap: "Share of formant values (F1–F3, 350 words), in %, that are not identical to the last bit after a change of computer. The build of Praat we used on ARM does not run with the older glibc."
+knitr::kable(machine_table, align = "lrrr")
+```
+
+`\end{minipage}\bigskip`{=latex}
+
+The Rust engine's values did not change in any of the analyses, and on
+the ARM computer the WebAssembly version gave the same numbers as well.
+We have not tested whether this is also true of macOS and Windows.
+
+For the other programs, changing glibc has a negligible effect: no
+formant value moved by as much as 0.0001 Hz. Moving from Intel to ARM
+has a larger effect, though in Praatfan's pure-Python version the values
+moved by at most 0.11 Hz. In Praat,
+`r decimals(praat_arm[, 100 * over_1 / values], 0)`% of the values moved
+by more than 1 Hz.
+
+In Praat, the differences are caused by the single multiply-and-add step
+(@sec-impl): when we compiled Praat for ARM without this step, the
+values were the same as on Intel, to within 0.0000001 Hz. All of Praat's
+values elsewhere in this paper were obtained on an Intel computer.
+
+## Following Praat more closely {#sec-compat}
+
+```{r}
+#| label: cp-compare
+#| include: false
+## The i. columns hold the default mode, next to compat = "praat"
+compat_agreement <- rbindlist(lapply(track_analyses, function(analysis_name) agreement_row(analysis_name, "Ccp")))[
+    agreement[arm == "Crs"],
+    on = "analysis", nomatch = NULL
+]
+## band energy, all bands pooled: relative |difference| from Praat
+## The band energies have no frames to disagree on, hence the NA
+band_energy_agreement <- function(arm) {
+    difference <- band_energy_differences(arm)
+    data.table(units = "relative", disagree = NA_real_, within = mean(difference <= 1e-9), median = median(difference))
+}
+compat_agreement <- rbind(
+    compat_agreement[, .(
+        label = analysis_label[analysis], units, disagree, i.disagree,
+        within, i.within, median, i.median
+    )],
+    cbind(
+        label = "band energy", band_energy_agreement("Ccp")[, .(units, disagree, within, median)],
+        setnames(band_energy_agreement("Crs")[, .(disagree, within, median)], c("i.disagree", "i.within", "i.median"))
+    )
+)
+```
+
+```{r}
+#| label: main-compat
+#| include: false
+## The mode does not change the center of gravity, so there is no such run
+compat_measures <- Filter(\(measure) !measure$analysis %in% unaffected_by_compat, short_measures)
+compat_p95_sd <- max(vapply(compat_measures, \(measure) {
+    frame_differences(measure, arm = "Ccp")[, p95(in_sd)]
+}, 0))
+## Rounded up, because the text says "below"
+compat_p95_sd <- decimals(ceiling(1000 * compat_p95_sd) / 1000, 3)
+```
+
+Praatfan also has an optional mode, `compat = "praat"`, for users who
+want values closer to Praat's, for example to continue an older data
+set. With it, 95% of the differences are below `r compat_p95_sd` SD
+for every measure of @tbl-main-agreement, including HNR (cc). Nothing
+else in this paper uses this mode.
+
+The mode replaces some of Praatfan's choices with the ones that were
+discovered by more thorough black-box testing of Praat, well after the
+initial version of Praatfan came out. Every rule that is used only in
+this mode comes from published papers or from documented tests of
+Praat's output. When exact agreement with Praat matters, we still
+recommend Praatfan GPL.
+
+# Where Praatfan deliberately differs {#sec-diff}
+
+**Silence.** To decide whether a frame is silent, Praat compares its
+loudest sample with the loudest sample of the whole recording. One
+loud click can therefore change the voicing of an entire long
+recording. Praatfan uses the 99.99th percentile of the absolute sample
+values instead of the maximum. Praatfan GPL, like Praat, uses the
+maximum.
+
+**Harmonicity by cross-correlation.** Praatfan looks for periods up to a
+pitch of 600 Hz, and Praat up to the Nyquist frequency. Praatfan
+therefore gives lower values where the best match is above 600 Hz,
+mostly in unvoiced frames (@sec-agree).
+
+**Resampling.** Praatfan differs from Praat in three ways:
+
+- *Length.* Praat rounds the new number of samples, and Praatfan takes
+  the integer part.
+
+- *Time.* Praat centers the new samples in the original duration, and
+  Praatfan counts them from its start, as for a sound read from a file.
+  The two differ by at most a quarter of an output sample.
+
+- *Exact doubling.* When the sample rate is exactly doubled, Praat's
+  output runs half an output sample ahead of the times Praat gives for
+  it. Praatfan doesn't.
+
+We measured this with sums of sine waves, whose exact values are known
+at any time. Apart from exact doubling, each program is accurate at its
+own sample times, and the two programs filter the signal in a similar
+way.
+
+**Spectral measures.** Praatfan's band energy counts whole frequency
+bins, and Praat cuts the bins at the ends of the band. Praatfan's
+spectrogram is a standard short-time Fourier transform with its own
+window, times, and frequencies, and is not meant to equal Praat's.
+Smaller differences are listed in Praatfan's repository
+(`docs/provenance.md`).
+
+# Availability {#sec-avail}
+
+Praatfan is on PyPI and at
+<https://github.com/ucpresearch/praatfan-core-clean>, under the MIT
+license. This paper describes version 0.2.0:
+
+```sh
+pip install praatfan==0.2.0 praatfan-rust==0.2.0
+```
+
+The R package is installed from the same repository. The second command,
+which is optional, installs the compiled program:
+
+```r
+remotes::install_github("ucpresearch/praatfan-core-clean@v0.2.0",
+                        subdir = "r-package")
+praatfan::pf_setup(ref = "v0.2.0")
+```
+
+Praatfan GPL is a separate package, under the GPL-3 license, at
+<https://github.com/ucpresearch/praatfan-core-rs>
+(`pip install praatfan-gpl==0.2.0`). The R package installs it with
+`pf_setup()`, as a compiled program or as WebAssembly:
+
+```r
+praatfan::pf_setup(engine = "gpl", ref = "v0.2.0")
+praatfan::pf_setup(engine = "gpl_wasm", ref = "v0.2.0")
+```
+
+`pf_setup()` only installs Praatfan GPL. To use it, select it for the
+rest of the session with `pf_engine()`, or for a single analysis with
+the argument `engine`:
+
+```r
+pf_engine("gpl")
+pf_formants("recording.wav", engine = "gpl")
+```
+
+In Python, `set_backend("praatfan_gpl")` selects it for the rest of the
+script, and both the methods and `call` work with every engine.
+@tbl-engines lists the names of all the engines.
+The WebAssembly version also needs mini-racer in Python
+(`pip install "praatfan[wasm]==0.2.0"`).
+
+`\begin{minipage}{\textwidth}`{=latex}
+
+| Engine                        | Name in Python  | Name in R    |
+|:------------------------------|:----------------|:-------------|
+| Praatfan, Rust, compiled      | `praatfan_rust` | `open`       |
+| Praatfan, Rust, WebAssembly   | `praatfan_wasm` | `wasm`       |
+| Praatfan, pure Python         | `praatfan`      | --           |
+| Praatfan GPL, compiled        | `praatfan_gpl`  | `gpl`        |
+| Praatfan GPL, WebAssembly     | --              | `gpl_wasm`   |
+
+: The engines, and the names that select them. {#tbl-engines}
+
+`\end{minipage}\bigskip`{=latex}
+
+The recordings, the scripts, and the source of this paper are at
+<https://github.com/ucpresearch/praatfan-paper>. The text is under the
+CC BY 4.0 license, the code is under the MIT license, and the recordings
+are in the public domain (CC0).
+
+The text and the analysis code of this paper were written with the help
+of Claude, a large language model. The author revised much of the text,
+and is responsible for both.
+
+# References {.unnumbered}

@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this paper, its code, or its recordings, please cite it as below."
+title: "Praatfan: a permissively licensed acoustic analysis library for Python, R, and web applications"
+type: dataset
+authors:
+  - family-names: "Cohen Priva"
+    given-names: "Uriel"
+    affiliation: "Brown University"
+version: "1.0.0"
+date-released: 2026-12-31
+license:            # the text, the code, and the recordings, in this order
+  - CC-BY-4.0
+  - MIT
+  - CC0-1.0
+repository-code: "https://github.com/ucpresearch/praatfan-paper"

@@ -1,0 +1,17 @@
+sound,voicing,frames,both,over_1_db,lower,both_praat_limit,over_1_db_praat_limit
+sibilant,unvoiced,5617,1786,1688,1688,2000,1132
+sibilant,voiced,336,126,99,99,131,72
+affricate,unvoiced,659,199,183,182,222,65
+affricate,voiced,28,16,13,13,16,3
+other fricative,unvoiced,2709,116,34,34,119,8
+other fricative,voiced,798,277,24,24,277,16
+stop release,unvoiced,2990,600,321,319,625,90
+stop release,voiced,278,136,41,41,139,6
+stop closure,unvoiced,6100,251,86,83,258,33
+stop closure,voiced,775,291,19,18,291,9
+vowel,unvoiced,2198,1101,179,167,1107,27
+vowel,voiced,20909,19548,3679,3622,19550,3575
+sonorant consonant,unvoiced,1233,222,22,16,226,7
+sonorant consonant,voiced,7458,4809,737,726,4810,716
+silence,unvoiced,8276,17,10,10,17,3
+silence,voiced,66,1,0,0,1,0

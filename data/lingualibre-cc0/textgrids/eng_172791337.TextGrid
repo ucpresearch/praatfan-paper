@@ -1,0 +1,86 @@
+File type = "ooTextFile"
+Object class = "TextGrid"
+
+xmin = 0
+xmax = 1.3893333333333333
+tiers? <exists>
+size = 3
+item []:
+    item [1]:
+        class = "IntervalTier"
+        name = "words"
+        xmin = 0.0
+        xmax = 1.3893333333333333
+        intervals: size = 3
+        intervals [1]:
+            xmin = 0.0
+            xmax = 0.195
+            text = ""
+        intervals [2]:
+            xmin = 0.195
+            xmax = 1.2461269049598227
+            text = "hypothesis"
+        intervals [3]:
+            xmin = 1.2461269049598227
+            xmax = 1.3893333333333333
+            text = ""
+    item [2]:
+        class = "IntervalTier"
+        name = "utterances"
+        xmin = 0.0
+        xmax = 1.3893333333333333
+        intervals: size = 1
+        intervals [1]:
+            xmin = 0.0
+            xmax = 1.3893333333333333
+            text = "hh-ay-p-aa-th-ah-s-ah-s"
+    item [3]:
+        class = "IntervalTier"
+        name = "phones"
+        xmin = 0.0
+        xmax = 1.3893333333333333
+        intervals: size = 11
+        intervals [1]:
+            xmin = 0.0
+            xmax = 0.195
+            text = ""
+        intervals [2]:
+            xmin = 0.195
+            xmax = 0.24101947919470837
+            text = "hh"
+        intervals [3]:
+            xmin = 0.24101947919470837
+            xmax = 0.31727591786762477
+            text = "ay"
+        intervals [4]:
+            xmin = 0.31727591786762477
+            xmax = 0.43077417567193127
+            text = "p"
+        intervals [5]:
+            xmin = 0.43077417567193127
+            xmax = 0.5605854862892018
+            text = "aa"
+        intervals [6]:
+            xmin = 0.5605854862892018
+            xmax = 0.65
+            text = "th"
+        intervals [7]:
+            xmin = 0.65
+            xmax = 0.685
+            text = "ah"
+        intervals [8]:
+            xmin = 0.685
+            xmax = 0.8200000000000001
+            text = "s"
+        intervals [9]:
+            xmin = 0.8200000000000001
+            xmax = 0.93
+            text = "ah"
+        intervals [10]:
+            xmin = 0.93
+            xmax = 1.2461269049598227
+            text = "s"
+        intervals [11]:
+            xmin = 1.2461269049598227
+            xmax = 1.3893333333333333
+            text = ""

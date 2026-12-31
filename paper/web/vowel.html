@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<input type="file" id="recording" accept=".wav" disabled>
+<pre id="results">Loading. If this message stays, the page was probably opened as a file.
+Browsers load the engine only from a web server. In this folder, run
+  python3 -m http.server
+and open http://localhost:8000/vowel.html</pre>
+
+<script type="module">
+import init, { Sound } from "./praatfan-wasm/praatfan_rust.js";
+import { valueAt } from "./value-at.mjs";
+await init();
+document.getElementById("results").textContent = "";
+document.getElementById("recording").disabled = false;
+
+const midpoint = 0.4957;  // of the vowel, in seconds
+
+const results = document.getElementById("results");
+
+document.getElementById("recording").onchange = async (event) => {
+  results.textContent = "";
+  if (event.target.files.length === 0) return;
+  try {
+    const bytes = await event.target.files[0].arrayBuffer();
+    results.textContent = measure(Sound.from_wav(new Uint8Array(bytes)));
+  } catch (error) {
+    results.textContent = `This file cannot be measured: ${error.message ?? error}`;
+  }
+};
+
+function measure(sound) {
+  // time step (0 = automatic), lowest and highest pitch
+  const pitch = sound.to_pitch_ac(0, 75, 600);
+  // time step, formants, ceiling, window length, pre-emphasis
+  const formants = sound.to_formant_burg(0.01, 5, 5500, 0.025, 50);
+
+  const f0 = valueAt(pitch.times(), pitch.values(), midpoint);
+  const f1 = valueAt(formants.times(), formants.formant_values(1), midpoint);
+  const f2 = valueAt(formants.times(), formants.formant_values(2), midpoint);
+  return `F0 ${f0.toFixed(1)} Hz\nF1 ${f1.toFixed(1)} Hz\nF2 ${f2.toFixed(1)} Hz`;
+}
+</script>

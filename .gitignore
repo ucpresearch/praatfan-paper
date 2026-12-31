@@ -1,0 +1,18 @@
+# Made by setup.sh, or by rendering
+/venv/
+/rlib/
+/engines/
+/scratch/
+/external-data/
+/paper/web/praatfan-wasm/
+/paper/web/hypothesis.wav
+/paper/*_files/
+/paper/*.pdf
+/paper/*.html
+/paper/*.tex
+__pycache__/
+*~
+.quarto/
+/paper/*.rmarkdown
+*.log
+*.aux
